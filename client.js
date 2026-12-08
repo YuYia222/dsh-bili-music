@@ -14,6 +14,25 @@ window.__ModuleLoader__.load({
     const ID = '@local/dsh-bili-music'
     const KIND = 'bili-music'
     const API = '/bili-music/api'
+    const CLIENT_VERSION = '1.0.2'
+
+    // Versions before 1.0.1 created a detached `new Audio()` with no id, so a
+    // hot-reloaded client cannot find and stop it. If we are being evaluated
+    // on a page that still has the old UI but has never recorded a client
+    // version, reload once: that guarantees the orphaned audio is gone. From
+    // 1.0.1 on, the audio has a stable id and is taken over instead.
+    function migratePreviousClient() {
+      try {
+        const previous = window.__dshBiliMusicVersion
+        window.__dshBiliMusicVersion = CLIENT_VERSION
+        if (previous === undefined && (document.querySelector('.bm-root') || document.querySelector('.bm-top-player'))) {
+          window.location.reload()
+        }
+      } catch {
+        // A reload is only a migration aid; never block the plugin on it.
+      }
+    }
+    migratePreviousClient()
 
     // ---------------------------------------------------------------- helpers
 
