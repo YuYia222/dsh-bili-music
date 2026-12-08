@@ -91,6 +91,31 @@ window.__ModuleLoader__.load({
     const VOLUME_KEY = 'dsh-bili-music.volume'
     const MODE_KEY = 'dsh-bili-music.mode'
     const MODE_LABELS = { list: '列表循环', one: '单曲循环', shuffle: '随机播放' }
+    const AUDIO_ID = 'dsh-bili-music-audio'
+
+    // One <audio> element per page, owned by this plugin. Keeping it in the
+    // document (instead of a detached `new Audio()`) means a hot-reloaded
+    // client can find the previous element and stop it before starting a new
+    // one; otherwise both elements keep playing and the tracks overlap.
+    function retireAudioElement(audio) {
+      if (!audio) return
+      try {
+        audio.pause()
+        audio.removeAttribute('src')
+        try { audio.load() } catch { /* element may already be gone */ }
+        audio.muted = true
+        audio.play = () => Promise.resolve()
+        audio.remove()
+      } catch {
+        // Best effort: never let cleanup break the new player.
+      }
+    }
+
+    function takeOverAudioElement() {
+      if (typeof document === 'undefined') return
+      const previous = document.getElementById(AUDIO_ID)
+      if (previous) retireAudioElement(previous)
+    }
 
     function readVolume() {
       try {
@@ -147,8 +172,14 @@ window.__ModuleLoader__.load({
 
       ensure() {
         if (this.audio !== null) return this.audio
-        const audio = new Audio()
+        takeOverAudioElement()
+        const audio = document.createElement('audio')
+        audio.id = AUDIO_ID
         audio.preload = 'auto'
+        audio.setAttribute('playsinline', '')
+        audio.setAttribute('aria-hidden', 'true')
+        audio.style.display = 'none'
+        document.body.appendChild(audio)
         audio.volume = this.volume
         audio.addEventListener('timeupdate', () => {
           this.time = audio.currentTime || 0
@@ -288,6 +319,16 @@ window.__ModuleLoader__.load({
       toggle() {
         if (this.playing) this.pause()
         else this.play()
+      },
+
+      dispose() {
+        const audio = this.audio
+        this.audio = null
+        retireAudioElement(audio)
+        this.playing = false
+        this.buffering = false
+        this.time = 0
+        this.duration = 0
       },
 
       randomIndex() {
@@ -2393,6 +2434,10 @@ window.__ModuleLoader__.load({
         name: 'sidebar.right.pane.tab',
         key: ID,
       }, SidebarMusicBody))
+
+      // Stop the audio when the plugin is disabled or hot-reloaded. Without
+      // this a detached media element can survive the UI and keep playing.
+      ctx.effect(() => () => player.dispose(), 'bili-music: stop audio on dispose')
     }
 
     return {
