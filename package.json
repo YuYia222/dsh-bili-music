@@ -1,0 +1,45 @@
+{
+  "name": "@local/dsh-bili-music",
+  "version": "1.0.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "description": "Bilibili music player in the DeepSeek Harness sidebar: QR login, following, favorites, uploads, search, lyrics and playlists.",
+  "keywords": [
+    "deepseek-harness",
+    "dsh-plugin",
+    "bilibili",
+    "music"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/YuYia222/dsh-bili-music.git"
+  },
+  "homepage": "https://github.com/YuYia222/dsh-bili-music#readme",
+  "bugs": {
+    "url": "https://github.com/YuYia222/dsh-bili-music/issues"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "qrcode.cjs",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg"
+  ],
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": ["@deepseek-ai/dsh-client-ui-sidebar-right"]
+    }
+  }
+}

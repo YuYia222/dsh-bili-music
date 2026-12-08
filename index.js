@@ -1,0 +1,1083 @@
+/**
+ * Host half of the Bilibili music sidebar.
+ *
+ * It owns every network call that needs a Bilibili login or a Referer header,
+ * and exposes them to the Client half as same-origin JSON routes under
+ * /bili-music/api. Audio is streamed through /bili-music/api/stream so the
+ * browser never has to send a Referer it is not allowed to set.
+ */
+import { createHash, randomUUID } from 'node:crypto'
+import { createRequire } from 'node:module'
+import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { Readable } from 'node:stream'
+
+const require = createRequire(import.meta.url)
+const qrcode = require('./qrcode.cjs')
+
+export const inject = ['webServer']
+
+const API = 'https://api.bilibili.com'
+const PASSPORT = 'https://passport.bilibili.com'
+const REFERER = 'https://www.bilibili.com/'
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0'
+const PREFIX = '/bili-music/api'
+const STREAM = '/bili-music/api/stream'
+const CREDENTIAL_KEY = 'dsh-bili-music/session'
+const DATA_DIR = join(homedir(), '.dsh-bili-music')
+const SESSION_FILE = join(DATA_DIR, 'session.json')
+const LIBRARY_FILE = join(DATA_DIR, 'library.json')
+
+const WBI_MIXIN = [
+  46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49,
+  33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13, 37, 48, 7, 16, 24, 55, 40, 61,
+  26, 17, 0, 1, 60, 51, 30, 4, 22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36,
+  20, 34, 44, 52,
+]
+
+const md5 = (text) => createHash('md5').update(text).digest('hex')
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+const absolute = (url) => (typeof url === 'string' && url.startsWith('//') ? `https:${url}` : url)
+
+class ApiError extends Error {
+  constructor(message, status = 400) {
+    super(message)
+    this.status = status
+  }
+}
+
+function sendJson(res, status, body) {
+  const payload = JSON.stringify(body)
+  res.statusCode = status
+  res.setHeader('content-type', 'application/json; charset=utf-8')
+  res.setHeader('cache-control', 'no-store')
+  res.end(payload)
+}
+
+function cookieHeader(session) {
+  const names = ['SESSDATA', 'bili_jct', 'DedeUserID', 'DedeUserID__ckMd5', 'sid']
+  return names.filter((name) => session?.[name]).map((name) => `${name}=${session[name]}`).join('; ')
+}
+
+function baseHeaders(session, extra = {}) {
+  const headers = {
+    'user-agent': UA,
+    referer: REFERER,
+    origin: 'https://www.bilibili.com',
+    'accept-language': 'zh-CN,zh;q=0.9',
+    ...extra,
+  }
+  if (session !== null) {
+    const cookie = cookieHeader(session)
+    if (cookie !== '') headers.cookie = cookie
+  }
+  return headers
+}
+
+async function fetchJsonRaw(url, { session = null, headers = {}, timeout = 15000 } = {}) {
+  const controller = new AbortController()
+  const timer = setTimeout(() => { controller.abort() }, timeout)
+  try {
+    const response = await fetch(url, { headers: baseHeaders(session, headers), signal: controller.signal, redirect: 'follow' })
+    const text = await response.text()
+    let body
+    try {
+      body = JSON.parse(text)
+    } catch {
+      throw new ApiError(`B站返回了非 JSON 内容（HTTP ${response.status}）`, 502)
+    }
+    if (!response.ok && body.code === undefined) {
+      throw new ApiError(`B站请求失败（HTTP ${response.status}）`, 502)
+    }
+    return { body, response }
+  } catch (error) {
+    if (error instanceof ApiError) throw error
+    if (error.name === 'AbortError') throw new ApiError('B站请求超时，请稍后重试', 504)
+    throw new ApiError(`无法连接 B站：${error.message}`, 502)
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function fetchJson(url, options = {}) {
+  return (await fetchJsonRaw(url, options)).body
+}
+
+function createState(ctx) {
+  return {
+    session: null,
+    me: null,
+    meAt: 0,
+    wbi: null,
+    cid: new Map(),
+    audio: new Map(),
+    lyrics: new Map(),
+    restored: null,
+    library: null,
+    librarySaving: Promise.resolve(),
+  }
+}
+
+function usableSession(value) {
+  return value !== null && typeof value === 'object'
+    && typeof value.SESSDATA === 'string' && value.SESSDATA.trim() !== ''
+}
+
+function sessionSavedAt(value) {
+  const at = Number(value?.savedAt)
+  return Number.isFinite(at) && at > 0 ? at : 0
+}
+
+async function readCredentialSession(ctx) {
+  const credentials = ctx.get('credentials')
+  if (credentials?.readRecord === undefined) return null
+  try {
+    const record = await credentials.readRecord(CREDENTIAL_KEY)
+    return usableSession(record?.payload) ? record.payload : null
+  } catch {
+    return null
+  }
+}
+
+async function readFileSession() {
+  try {
+    const value = JSON.parse(await readFile(SESSION_FILE, 'utf8'))
+    return usableSession(value) ? value : null
+  } catch {
+    return null
+  }
+}
+
+async function persistSessionFile(session) {
+  try {
+    await mkdir(DATA_DIR, { recursive: true })
+    await writeFile(SESSION_FILE, JSON.stringify(session), 'utf8')
+    await chmod(SESSION_FILE, 0o600).catch(() => {})
+  } catch {
+    // The credential store may still have it; never fail a login over the backup.
+  }
+}
+
+async function loadSession(ctx, state) {
+  // The host can start plugins before every service is mounted, so retry a few
+  // times instead of giving up on the first missing readRecord().
+  let best = null
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const [credential, file] = await Promise.all([readCredentialSession(ctx), readFileSession()])
+    if (credential !== null && file !== null) {
+      best = sessionSavedAt(file) > sessionSavedAt(credential) ? file : credential
+    } else {
+      best = credential ?? file
+    }
+    if (best !== null) break
+    await sleep([150, 300, 600][attempt] ?? 0)
+  }
+  if (best !== null) {
+    if (sessionSavedAt(best) === 0) best = { ...best, savedAt: Date.now() }
+    await persistSessionFile(best)
+  }
+  return best
+}
+
+async function saveSession(ctx, state, session) {
+  const value = { ...session, savedAt: Date.now() }
+  state.session = value
+  state.me = null
+  state.meAt = 0
+  state.wbi = null
+  // Always keep the file copy: it is the fallback if the credential store is
+  // slow, locked or reset on the next app start.
+  await persistSessionFile(value)
+  const credentials = ctx.get('credentials')
+  if (credentials?.modifyRecord !== undefined) {
+    try {
+      await credentials.modifyRecord(CREDENTIAL_KEY, async () => ({ kind: 'grant', payload: value }))
+    } catch {
+      // The file above is enough.
+    }
+  }
+}
+
+async function clearSession(ctx, state) {
+  state.session = null
+  state.me = null
+  state.meAt = 0
+  state.wbi = null
+  const credentials = ctx.get('credentials')
+  if (credentials?.deleteRecord !== undefined) {
+    try {
+      await credentials.deleteRecord(CREDENTIAL_KEY)
+    } catch {
+      // Ignore: the file fallback is removed below too.
+    }
+  }
+  try {
+    await writeFile(SESSION_FILE, '{}', 'utf8')
+    await chmod(SESSION_FILE, 0o600).catch(() => {})
+  } catch {
+    // Nothing to remove.
+  }
+}
+
+function cleanText(value, max) {
+  return typeof value === 'string' ? value.trim().slice(0, max) : ''
+}
+
+function normalizeTrack(input) {
+  if (input === null || typeof input !== 'object') throw new ApiError('歌曲信息不完整', 400)
+  const bvid = cleanText(input.bvid, 24)
+  if (!/^BV[0-9A-Za-z]{8,}$/.test(bvid)) throw new ApiError('歌曲 bvid 不合法', 400)
+  const mid = Number(input.mid)
+  const created = Number(input.created)
+  const play = Number(input.play)
+  return {
+    bvid,
+    title: cleanText(input.title, 300) || bvid,
+    author: cleanText(input.author, 100),
+    mid: Number.isFinite(mid) && mid > 0 ? mid : 0,
+    face: cleanText(input.face, 600),
+    cover: cleanText(input.cover, 600),
+    duration: cleanText(input.duration, 20),
+    created: Number.isFinite(created) && created > 0 ? created : 0,
+    play: Number.isFinite(play) && play > 0 ? play : 0,
+  }
+}
+
+function cleanPlaylistName(value) {
+  const name = typeof value === 'string' ? value.trim().replace(/\s+/g, ' ') : ''
+  if (name === '') throw new ApiError('请输入歌单名称', 400)
+  return name.slice(0, 40)
+}
+
+function emptyLibrary() {
+  return { favorites: [], playlists: [] }
+}
+
+async function loadLibrary() {
+  let parsed
+  try {
+    parsed = JSON.parse(await readFile(LIBRARY_FILE, 'utf8'))
+  } catch {
+    return emptyLibrary()
+  }
+  const favorites = []
+  for (const item of Array.isArray(parsed?.favorites) ? parsed.favorites : []) {
+    try {
+      favorites.push(normalizeTrack(item))
+    } catch {
+      // Skip entries written by an older or broken version.
+    }
+    if (favorites.length >= 500) break
+  }
+  const playlists = []
+  for (const item of Array.isArray(parsed?.playlists) ? parsed.playlists : []) {
+    if (item === null || typeof item !== 'object') continue
+    const id = cleanText(item.id, 60)
+    const name = cleanText(item.name, 40)
+    if (id === '' || name === '') continue
+    const tracks = []
+    for (const track of Array.isArray(item.tracks) ? item.tracks : []) {
+      try {
+        tracks.push(normalizeTrack(track))
+      } catch {
+        // Skip broken entries.
+      }
+      if (tracks.length >= 500) break
+    }
+    const createdAt = Number(item.createdAt)
+    playlists.push({ id, name, tracks, createdAt: Number.isFinite(createdAt) ? createdAt : Date.now() })
+    if (playlists.length >= 50) break
+  }
+  return { favorites, playlists }
+}
+
+async function ensureLibrary(state) {
+  if (state.library === null) state.library = await loadLibrary()
+  return state.library
+}
+
+function saveLibrary(state) {
+  const snapshot = JSON.stringify(state.library)
+  state.librarySaving = state.librarySaving.then(async () => {
+    await mkdir(DATA_DIR, { recursive: true })
+    const temp = `${LIBRARY_FILE}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
+    await writeFile(temp, snapshot, 'utf8')
+    await chmod(temp, 0o600).catch(() => {})
+    await rename(temp, LIBRARY_FILE)
+  }).catch(() => {
+    // Keep the in-memory library usable even if the disk write failed.
+  })
+  return state.librarySaving
+}
+
+function playlistById(library, value) {
+  const id = cleanText(value, 60)
+  const playlist = library.playlists.find((item) => item.id === id)
+  if (playlist === undefined) throw new ApiError('歌单不存在', 404)
+  return playlist
+}
+
+async function biliGet(state, path, params = {}, { signed = false, retryRisk = true, timeout } = {}) {
+  const query = new URLSearchParams()
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== null) query.set(key, String(value))
+  }
+  let url
+  if (signed) {
+    const mixin = await wbiMixin(state)
+    const wts = Math.floor(Date.now() / 1000)
+    query.set('wts', String(wts))
+    const pairs = [...query.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value.replace(/[!'()*]/g, ''))}`)
+    const base = pairs.join('&')
+    url = `${API}${path}?${base}&w_rid=${md5(base + mixin)}`
+  } else {
+    const base = query.toString()
+    url = base === '' ? `${API}${path}` : `${API}${path}?${base}`
+  }
+  const body = await fetchJson(url, { session: state.session, timeout })
+  if (body.code === -101) {
+    state.me = null
+    throw new ApiError('B站登录已过期，请重新扫码登录', 401)
+  }
+  if (signed && retryRisk && [412, -352, -799].includes(body.code)) {
+    state.wbi = null
+    await sleep(350)
+    return biliGet(state, path, params, { signed, retryRisk: false, timeout })
+  }
+  return body
+}
+
+async function wbiMixin(state) {
+  if (state.wbi !== null && Date.now() - state.wbi.at < 8 * 60 * 1000) return state.wbi.mixin
+  const body = await fetchJson(`${API}/x/web-interface/nav`, { session: state.session })
+  const img = body?.data?.wbi_img?.img_url
+  const sub = body?.data?.wbi_img?.sub_url
+  if (typeof img !== 'string' || typeof sub !== 'string') throw new ApiError('无法获取 WBI 签名密钥', 502)
+  const name = (url) => url.split('/').pop().split('.')[0]
+  const raw = name(img) + name(sub)
+  const mixin = WBI_MIXIN.map((index) => raw[index] ?? '').join('').slice(0, 32)
+  state.wbi = { mixin, at: Date.now() }
+  return mixin
+}
+
+function sessionExpiry(session) {
+  const raw = typeof session?.SESSDATA === 'string' ? session.SESSDATA : ''
+  if (raw === '') return null
+  try {
+    const stamp = Number(decodeURIComponent(raw).split(',')[1])
+    return Number.isFinite(stamp) && stamp > 0 ? stamp * 1000 : null
+  } catch {
+    return null
+  }
+}
+
+async function getMe(state, { force = false } = {}) {
+  if (!force && state.me !== null && Date.now() - state.meAt < 60 * 1000) return state.me
+  if (state.session === null) return null
+  let body = await fetchJson(`${API}/x/web-interface/nav`, { session: state.session })
+  // B站 occasionally answers -101 for a valid cookie on a cold connection;
+  // one short retry avoids dumping the user back onto the login card.
+  if (body.code === -101 || body?.data?.isLogin !== true) {
+    await sleep(500)
+    body = await fetchJson(`${API}/x/web-interface/nav`, { session: state.session })
+  }
+  if (body.code === -101 || body?.data?.isLogin !== true) {
+    state.me = null
+    return null
+  }
+  state.me = {
+    mid: body.data.mid,
+    uname: body.data.uname,
+    face: absolute(body.data.face),
+    level: body.data.level_info?.current_level ?? 0,
+  }
+  state.meAt = Date.now()
+  return state.me
+}
+
+function requireLogin(state) {
+  if (state.session === null) throw new ApiError('请先扫码登录 B站', 401)
+}
+
+async function following(state, page, pageSize) {
+  requireLogin(state)
+  const me = await getMe(state)
+  if (me === null) throw new ApiError('请先扫码登录 B站', 401)
+  const body = await biliGet(state, '/x/relation/followings', {
+    vmid: me.mid, pn: page, ps: pageSize, order: 'desc', order_type: 'attention',
+  })
+  if (body.code !== 0) throw new ApiError(body.message || '读取关注列表失败', 502)
+  const list = body.data?.list ?? []
+  return {
+    items: list.map((item) => ({
+      mid: item.mid,
+      uname: item.uname,
+      face: absolute(item.face),
+      sign: item.sign ?? '',
+    })),
+    total: body.data?.total ?? list.length,
+  }
+}
+
+async function upVideos(state, mid, page, pageSize) {
+  requireLogin(state)
+  const params = { mid, pn: page, ps: pageSize, order: 'pubdate', platform: 'web', web_location: 1550101 }
+  let body = await biliGet(state, '/x/space/wbi/arc/search', params, { signed: true })
+  if (body.code !== 0) {
+    body = await biliGet(state, '/x/space/arc/search', {
+      mid, pn: page, ps: pageSize, order: 'pubdate',
+    })
+  }
+  if (body.code !== 0) {
+    if (body.code === -404) throw new ApiError('这个 UP 主不存在或已注销', 404)
+    throw new ApiError(body.message || '读取 UP 投稿失败', 502)
+  }
+  const vlist = body.data?.list?.vlist ?? []
+  const count = body.data?.page?.count ?? vlist.length
+  return {
+    items: vlist.map((item) => ({
+      bvid: item.bvid,
+      title: item.title,
+      cover: absolute(item.pic),
+      author: item.author ?? '',
+      duration: item.length ?? '',
+      created: item.created ?? 0,
+    })),
+    total: count,
+  }
+}
+
+async function favoriteFolders(state) {
+  requireLogin(state)
+  const me = await getMe(state)
+  if (me === null) throw new ApiError('请先扫码登录 B站', 401)
+  const body = await biliGet(state, '/x/v3/fav/folder/created/list-all', {
+    up_mid: me.mid, web_location: 333.1387,
+  })
+  if (body.code !== 0) throw new ApiError(body.message || '读取收藏夹失败', 502)
+  return {
+    items: (body.data?.list ?? []).map((folder) => ({
+      id: folder.id,
+      title: folder.title,
+      count: folder.media_count ?? 0,
+      cover: absolute(folder.cover ?? ''),
+    })),
+  }
+}
+
+async function favoriteItems(state, mediaId, page, pageSize) {
+  requireLogin(state)
+  const body = await biliGet(state, '/x/v3/fav/resource/list', {
+    media_id: mediaId, pn: page, ps: pageSize, platform: 'web', web_location: 333.1387,
+  })
+  if (body.code !== 0) throw new ApiError(body.message || '读取收藏内容失败', 502)
+  const medias = (body.data?.medias ?? []).filter((item) => item.type === 2 && typeof item.bvid === 'string')
+  return {
+    items: medias.map((item) => ({
+      bvid: item.bvid,
+      title: item.title,
+      cover: absolute(item.cover),
+      author: item.upper?.name ?? '',
+      duration: item.duration ?? '',
+      created: item.pubtime ?? 0,
+    })),
+    more: body.data?.has_more === true,
+    total: body.data?.info?.media_count ?? medias.length,
+  }
+}
+
+function plainText(value) {
+  if (typeof value !== 'string') return ''
+  return value
+    .replace(/<[^>]*>/g, '')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&nbsp;/g, ' ')
+    .trim()
+}
+
+function secondsText(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return typeof value === 'string' ? value : ''
+  const total = Math.round(value)
+  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`
+}
+
+function durationLabel(value) {
+  if (typeof value === 'number') return secondsText(value)
+  if (typeof value !== 'string') return ''
+  const match = /^(\d+):(\d{1,2})$/.exec(value.trim())
+  if (match === null) return value
+  return `${match[1]}:${match[2].padStart(2, '0')}`
+}
+
+async function searchVideos(state, keyword, page) {
+  const body = await biliGet(state, '/x/web-interface/wbi/search/type', {
+    search_type: 'video', keyword, page, page_size: 20, order: 'totalrank',
+  }, { signed: true })
+  if (body.code !== 0) throw new ApiError(body.message || '搜索失败', 502)
+  const result = Array.isArray(body.data?.result) ? body.data.result : []
+  const items = result
+    .filter((item) => item !== null && typeof item.bvid === 'string' && item.bvid !== '')
+    .map((item) => ({
+      bvid: item.bvid,
+      title: plainText(item.title),
+      author: item.author ?? '',
+      mid: item.mid ?? 0,
+      face: '',
+      cover: absolute(item.pic),
+      duration: durationLabel(item.duration),
+      created: item.pubdate ?? 0,
+      play: item.play ?? 0,
+    }))
+  const pages = Number(body.data?.numPages ?? 0)
+  return { items, more: pages > page, total: Number(body.data?.numResults ?? items.length) }
+}
+
+async function popularVideos(state, page) {
+  const body = await biliGet(state, '/x/web-interface/popular', { pn: page, ps: 20 })
+  if (body.code !== 0) throw new ApiError(body.message || '读取热门视频失败', 502)
+  const list = Array.isArray(body.data?.list) ? body.data.list : []
+  return {
+    items: list.map((item) => ({
+      bvid: item.bvid,
+      title: plainText(item.title),
+      author: item.owner?.name ?? '',
+      mid: item.owner?.mid ?? 0,
+      face: absolute(item.owner?.face ?? ''),
+      cover: absolute(item.pic),
+      duration: secondsText(item.duration),
+      created: item.pubdate ?? 0,
+      play: item.stat?.view ?? 0,
+    })),
+    more: body.data?.no_more !== true,
+    total: body.data?.total ?? list.length,
+  }
+}
+
+async function resolveCid(state, bvid) {
+  const cached = state.cid.get(bvid)
+  if (cached !== undefined && Date.now() - cached.at < 24 * 60 * 60 * 1000) return cached.cid
+  const body = await biliGet(state, '/x/player/pagelist', { bvid })
+  if (body.code !== 0 || !Array.isArray(body.data) || body.data.length === 0) {
+    throw new ApiError(body.message || '无法读取视频分P信息', 502)
+  }
+  const cid = body.data[0].cid
+  state.cid.set(bvid, { cid, at: Date.now() })
+  return cid
+}
+
+async function resolveAudioUrl(state, bvid, cid) {
+  const key = `${bvid}:${cid}`
+  const cached = state.audio.get(key)
+  if (cached !== undefined && Date.now() - cached.at < 30 * 60 * 1000) return cached.url
+  const body = await biliGet(state, '/x/player/wbi/playurl', {
+    bvid, cid, fnval: 4048, fnver: 0, fourk: 1, qn: 0,
+  }, { signed: true })
+  if (body.code !== 0) throw new ApiError(body.message || '无法解析音频地址', 502)
+  const audios = Array.isArray(body.data?.dash?.audio) ? body.data.dash.audio : []
+  const rank = (item) => ({ 30280: 3, 30232: 2, 30216: 1 }[item.id] ?? 0) * 1e9 + (item.bandwidth ?? 0)
+  audios.sort((a, b) => rank(b) - rank(a))
+  const url = audios[0]?.baseUrl ?? audios[0]?.base_url ?? body.data?.durl?.[0]?.url
+  if (typeof url !== 'string' || url === '') throw new ApiError('这个视频没有可播放的音频流', 404)
+  state.audio.set(key, { url, at: Date.now() })
+  return url
+}
+
+async function videoLyrics(state, bvid, cid) {
+  requireLogin(state)
+  const realCid = cid > 0 ? cid : await resolveCid(state, bvid)
+  const key = `${bvid}:${realCid}`
+  const cached = state.lyrics.get(key)
+  if (cached !== undefined && Date.now() - cached.at < 30 * 60 * 1000) return cached.value
+  const body = await biliGet(state, '/x/player/wbi/v2', { bvid, cid: realCid }, { signed: true })
+  if (body.code !== 0) throw new ApiError(body.message || '读取字幕失败', 502)
+  const subtitles = Array.isArray(body.data?.subtitle?.subtitles) ? body.data.subtitle.subtitles : []
+  if (subtitles.length === 0) {
+    const empty = { items: [], language: '', message: '这个视频没有字幕' }
+    state.lyrics.set(key, { value: empty, at: Date.now() })
+    return empty
+  }
+  const preferred = subtitles.find((item) => ['zh-Hans', 'zh-CN', 'ai-zh'].includes(item.lan))
+    ?? subtitles.find((item) => String(item.lan ?? '').startsWith('zh'))
+    ?? subtitles[0]
+  const url = absolute(preferred?.subtitle_url ?? '')
+  if (typeof url !== 'string' || url === '') {
+    return { items: [], language: preferred?.lan_doc ?? '', message: '这个视频没有可用的字幕' }
+  }
+  const subtitle = await fetchJson(url, { timeout: 12000 })
+  const items = (Array.isArray(subtitle?.body) ? subtitle.body : [])
+    .map((item) => ({
+      time: Number(item.from),
+      text: plainText(item.content ?? ''),
+    }))
+    .filter((item) => Number.isFinite(item.time) && item.time >= 0 && item.text !== '')
+  const value = { items, language: preferred.lan_doc ?? preferred.lan ?? '' }
+  state.lyrics.set(key, { value, at: Date.now() })
+  return value
+}
+
+async function streamAudio(state, req, res, url) {
+  const range = req.headers.range
+  const controller = new AbortController()
+  res.on('close', () => { controller.abort() })
+  const headers = baseHeaders(null, range === undefined ? {} : { range })
+  let upstream
+  try {
+    upstream = await fetch(url, { headers, redirect: 'follow', signal: controller.signal })
+  } catch (error) {
+    if (error.name === 'AbortError') return
+    sendJson(res, 502, { error: `音频 CDN 连接失败：${error.message}` })
+    return
+  }
+  if (!upstream.ok && upstream.status !== 206) {
+    const text = await upstream.text().catch(() => '')
+    sendJson(res, 502, { error: `音频 CDN 返回 ${upstream.status}${text === '' ? '' : `：${text.slice(0, 120)}`}` })
+    return
+  }
+  res.statusCode = upstream.status
+  for (const [header, value] of upstream.headers) {
+    if (['content-type', 'content-length', 'content-range', 'accept-ranges', 'cache-control', 'last-modified', 'etag'].includes(header)) {
+      res.setHeader(header, value)
+    }
+  }
+  const contentType = String(res.getHeader('content-type') ?? '')
+  if (contentType === '' || contentType.startsWith('application/octet-stream') || contentType.startsWith('video/mp4')) {
+    res.setHeader('content-type', 'audio/mp4')
+  }
+  if (upstream.body === null) {
+    res.end()
+    return
+  }
+  const body = Readable.fromWeb(upstream.body)
+  body.on('error', () => { res.destroy() })
+  body.pipe(res)
+}
+
+async function qrCode(url) {
+  const qr = qrcode(0, 'M')
+  qr.addData(url)
+  qr.make()
+  return qr.createSvgTag({ cellSize: 5, margin: 2, scalable: true })
+}
+
+function parseLoginCookies(loginUrl) {
+  const cookies = {}
+  if (typeof loginUrl !== 'string' || loginUrl === '') return cookies
+  let raw = ''
+  try {
+    raw = new URL(loginUrl).search.replace(/^\?/, '')
+  } catch {
+    return cookies
+  }
+  for (const part of raw.split('&')) {
+    const index = part.indexOf('=')
+    if (index <= 0) continue
+    cookies[decodeURIComponent(part.slice(0, index))] = part.slice(index + 1)
+  }
+  return cookies
+}
+
+function cookiePairsFromHeaders(response) {
+  const cookies = {}
+  let lines = []
+  if (typeof response.headers.getSetCookie === 'function') {
+    lines = response.headers.getSetCookie()
+  } else {
+    const combined = response.headers.get('set-cookie') ?? ''
+    lines = combined === '' ? [] : combined.split(/,(?=\s*[^;=]+=)/)
+  }
+  for (const line of lines) {
+    const pair = line.split(';', 1)[0]
+    const index = pair.indexOf('=')
+    if (index <= 0) continue
+    const name = pair.slice(0, index).trim()
+    if (name !== '') cookies[name] = pair.slice(index + 1).trim()
+  }
+  return cookies
+}
+
+async function readBody(req) {
+  let text = ''
+  for await (const chunk of req) {
+    text += chunk
+    if (text.length > 64 * 1024) throw new ApiError('请求体过大', 413)
+  }
+  return text
+}
+
+async function readJsonBody(req) {
+  const text = await readBody(req)
+  if (text.trim() === '') return {}
+  try {
+    const body = JSON.parse(text)
+    if (body === null || typeof body !== 'object' || Array.isArray(body)) throw new Error('not an object')
+    return body
+  } catch {
+    throw new ApiError('请求格式不正确', 400)
+  }
+}
+
+let browserLoginTask = null
+let browserLoginError = ''
+
+async function startBrowserLogin(ctx, state) {
+  if (browserLoginTask !== null) return { started: true, running: true }
+  browserLoginError = ''
+  const task = (async () => {
+    const profile = process.env.DSH_PROFILE || 'desktop'
+    const profileRequire = createRequire(join(homedir(), '.dsh', 'profiles', profile, 'package.json'))
+    const { chromium } = profileRequire('playwright-core')
+    const browser = await chromium.launch({
+      channel: 'msedge',
+      headless: false,
+      args: ['--start-maximized'],
+    })
+    try {
+      const context = await browser.newContext({ viewport: null })
+      const page = await context.newPage()
+      await page.goto(`${PASSPORT}/login`, { waitUntil: 'domcontentloaded', timeout: 45000 })
+      const deadline = Date.now() + 5 * 60 * 1000
+      const names = ['SESSDATA', 'bili_jct', 'DedeUserID', 'DedeUserID__ckMd5', 'sid']
+      while (Date.now() < deadline) {
+        if (page.isClosed()) break
+        const cookies = await context.cookies()
+        const found = {}
+        for (const cookie of cookies) {
+          if (names.includes(cookie.name) && cookie.domain.includes('bilibili.com')) found[cookie.name] = cookie.value
+        }
+        if (found.SESSDATA !== undefined) {
+          await saveSession(ctx, state, found)
+          return
+        }
+        await sleep(1000)
+      }
+    } finally {
+      await browser.close().catch(() => {})
+    }
+  })().catch((error) => {
+    browserLoginError = error instanceof Error ? error.message : String(error)
+  }).finally(() => {
+    browserLoginTask = null
+  })
+  browserLoginTask = task
+  return { started: true, running: true }
+}
+
+async function handleApi(ctx, state, req, res) {
+  const url = new URL(req.url ?? '/', 'http://localhost')
+  const path = url.pathname.slice(PREFIX.length) || '/'
+  const page = Math.max(1, Number(url.searchParams.get('page') ?? '1') || 1)
+
+  try {
+    if (req.method === 'GET' && path === '/me') {
+      const me = await getMe(state)
+      const expiresAt = sessionExpiry(state.session)
+      sendJson(res, 200, {
+        loggedIn: me !== null,
+        user: me === null ? null : { ...me, expiresAt },
+        expiresAt,
+      })
+      return
+    }
+
+    if (req.method === 'GET' && path === '/qr') {
+      const body = await fetchJson(`${PASSPORT}/x/passport-login/web/qrcode/generate?source=main-fe-header`)
+      if (body.code !== 0) throw new ApiError(body.message || '无法生成登录二维码', 502)
+      const loginUrl = body.data?.url
+      const key = body.data?.qrcode_key
+      if (typeof loginUrl !== 'string' || typeof key !== 'string') throw new ApiError('二维码数据不完整', 502)
+      sendJson(res, 200, { key, url: loginUrl, svg: await qrCode(loginUrl) })
+      return
+    }
+
+    if (req.method === 'GET' && path === '/qr/poll') {
+      const key = url.searchParams.get('key') ?? ''
+      if (key === '') throw new ApiError('缺少 qrcode_key', 400)
+      const { body, response } = await fetchJsonRaw(`${PASSPORT}/x/passport-login/web/qrcode/poll?qrcode_key=${encodeURIComponent(key)}&source=main-fe-header`)
+      const code = body?.data?.code
+      if (code === 0) {
+        const cookies = {
+          ...cookiePairsFromHeaders(response),
+          ...parseLoginCookies(body.data?.url),
+        }
+        if (cookies.SESSDATA === undefined) {
+          const keys = Object.keys(cookies).join(',') || '无'
+          throw new ApiError(`登录成功但未拿到 SESSDATA（拿到：${keys}）`, 502)
+        }
+        await saveSession(ctx, state, cookies)
+        const me = await getMe(state, { force: true })
+        sendJson(res, 200, { status: 'ok', user: me })
+        return
+      }
+      if (code === 86101) { sendJson(res, 200, { status: 'waiting' }); return }
+      if (code === 86090) { sendJson(res, 200, { status: 'scanned' }); return }
+      if (code === 86038) { sendJson(res, 200, { status: 'expired' }); return }
+      sendJson(res, 200, { status: 'unknown', message: body?.data?.message ?? body.message ?? '' })
+      return
+    }
+
+    if (req.method === 'POST' && path === '/login/browser') {
+      await readBody(req)
+      const result = await startBrowserLogin(ctx, state)
+      sendJson(res, 200, { ...result, error: browserLoginError })
+      return
+    }
+
+    if (req.method === 'POST' && path === '/logout') {
+      await readBody(req)
+      await clearSession(ctx, state)
+      sendJson(res, 200, { ok: true })
+      return
+    }
+
+    if (req.method === 'GET' && path === '/library') {
+      const library = await ensureLibrary(state)
+      sendJson(res, 200, { favorites: library.favorites, playlists: library.playlists })
+      return
+    }
+
+    if (req.method === 'POST' && path === '/library/favorites/batch') {
+      const body = await readJsonBody(req)
+      const incoming = Array.isArray(body.tracks) ? body.tracks : []
+      if (incoming.length === 0) throw new ApiError('没有选中歌曲', 400)
+      if (incoming.length > 200) throw new ApiError('一次最多处理 200 首', 400)
+      const byBvid = new Map()
+      for (const item of incoming) {
+        const track = normalizeTrack(item)
+        if (track !== null) byBvid.set(track.bvid, track)
+      }
+      const tracks = [...byBvid.values()]
+      if (tracks.length === 0) throw new ApiError('选中歌曲不合法', 400)
+      const favorite = body.favorite !== false
+      const library = await ensureLibrary(state)
+      if (favorite) {
+        for (const track of tracks) {
+          const index = library.favorites.findIndex((item) => item.bvid === track.bvid)
+          if (index >= 0) library.favorites[index] = track
+          else library.favorites.unshift(track)
+        }
+      } else {
+        const ids = new Set(tracks.map((track) => track.bvid))
+        library.favorites = library.favorites.filter((item) => !ids.has(item.bvid))
+      }
+      await saveLibrary(state)
+      sendJson(res, 200, { ok: true, favorite, count: tracks.length, favorites: library.favorites })
+      return
+    }
+
+    if (req.method === 'POST' && path === '/library/favorite') {
+      const body = await readJsonBody(req)
+      const track = normalizeTrack(body.track)
+      const favorite = body.favorite !== false
+      const library = await ensureLibrary(state)
+      const index = library.favorites.findIndex((item) => item.bvid === track.bvid)
+      if (favorite) {
+        if (index >= 0) library.favorites[index] = track
+        else library.favorites.unshift(track)
+      } else if (index >= 0) {
+        library.favorites.splice(index, 1)
+      }
+      await saveLibrary(state)
+      sendJson(res, 200, { ok: true, favorite, count: library.favorites.length })
+      return
+    }
+
+    if (req.method === 'POST' && path === '/library/playlists') {
+      const body = await readJsonBody(req)
+      const library = await ensureLibrary(state)
+      if (library.playlists.length >= 50) throw new ApiError('最多只能建 50 个歌单', 400)
+      const playlist = { id: randomUUID(), name: cleanPlaylistName(body.name), tracks: [], createdAt: Date.now() }
+      library.playlists.unshift(playlist)
+      await saveLibrary(state)
+      sendJson(res, 200, { ok: true, playlist })
+      return
+    }
+
+    if (req.method === 'POST' && path === '/library/playlists/rename') {
+      const body = await readJsonBody(req)
+      const library = await ensureLibrary(state)
+      const playlist = playlistById(library, body.id)
+      playlist.name = cleanPlaylistName(body.name)
+      await saveLibrary(state)
+      sendJson(res, 200, { ok: true, playlist })
+      return
+    }
+
+    if (req.method === 'POST' && path === '/library/playlists/delete') {
+      const body = await readJsonBody(req)
+      const library = await ensureLibrary(state)
+      const playlist = playlistById(library, body.id)
+      library.playlists = library.playlists.filter((item) => item.id !== playlist.id)
+      await saveLibrary(state)
+      sendJson(res, 200, { ok: true, id: playlist.id })
+      return
+    }
+
+    if (req.method === 'POST' && path === '/library/playlists/add') {
+      const body = await readJsonBody(req)
+      const library = await ensureLibrary(state)
+      const playlist = playlistById(library, body.id)
+      const incoming = Array.isArray(body.tracks) ? body.tracks : [body.track]
+      if (incoming.length > 500) throw new ApiError('一次最多加入 500 首', 400)
+      const tracks = incoming
+        .map((item) => normalizeTrack(item))
+        .filter((track) => track !== null)
+      if (tracks.length === 0) throw new ApiError('没有可加入的歌曲', 400)
+      let changed = false
+      for (const track of tracks) {
+        if (!playlist.tracks.some((item) => item.bvid === track.bvid)) {
+          if (playlist.tracks.length >= 500) throw new ApiError('一个歌单最多 500 首', 400)
+          playlist.tracks.push(track)
+          changed = true
+        }
+      }
+      if (changed) await saveLibrary(state)
+      sendJson(res, 200, { ok: true, playlist })
+      return
+    }
+
+    if (req.method === 'POST' && path === '/library/playlists/remove') {
+      const body = await readJsonBody(req)
+      const library = await ensureLibrary(state)
+      const playlist = playlistById(library, body.id)
+      const incoming = Array.isArray(body.bvids) ? body.bvids : [body.bvid]
+      const ids = new Set(incoming.map((value) => cleanText(value, 24)).filter((value) => value !== ''))
+      playlist.tracks = playlist.tracks.filter((item) => !ids.has(item.bvid))
+      await saveLibrary(state)
+      sendJson(res, 200, { ok: true, playlist })
+      return
+    }
+
+    if (req.method === 'POST' && path === '/library/playlists/reorder') {
+      const body = await readJsonBody(req)
+      const library = await ensureLibrary(state)
+      const playlist = playlistById(library, body.id)
+      const from = Number(body.from)
+      const to = Number(body.to)
+      if (!Number.isInteger(from) || !Number.isInteger(to) || from < 0 || to < 0 || from >= playlist.tracks.length || to >= playlist.tracks.length) {
+        throw new ApiError('排序位置不合法', 400)
+      }
+      if (from !== to) {
+        const [item] = playlist.tracks.splice(from, 1)
+        playlist.tracks.splice(to, 0, item)
+        await saveLibrary(state)
+      }
+      sendJson(res, 200, { ok: true, playlist })
+      return
+    }
+
+    if (req.method === 'GET' && path === '/lyrics') {
+      const bvid = cleanText(url.searchParams.get('bvid'), 24)
+      if (!/^BV[0-9A-Za-z]{8,}$/.test(bvid)) throw new ApiError('歌曲 bvid 不合法', 400)
+      const cidValue = Number(url.searchParams.get('cid'))
+      const cid = Number.isFinite(cidValue) && cidValue > 0 ? cidValue : 0
+      sendJson(res, 200, await videoLyrics(state, bvid, cid))
+      return
+    }
+
+    if (req.method === 'GET' && path === '/following') {
+      const result = await following(state, page, 30)
+      sendJson(res, 200, { items: result.items, more: page * 30 < result.total })
+      return
+    }
+
+    if (req.method === 'GET' && path === '/up') {
+      const mid = Number(url.searchParams.get('mid'))
+      if (!Number.isFinite(mid) || mid <= 0) throw new ApiError('缺少 UP 主 mid', 400)
+      const result = await upVideos(state, mid, page, 30)
+      sendJson(res, 200, { items: result.items, more: page * 30 < result.total, total: result.total })
+      return
+    }
+
+    if (req.method === 'GET' && path === '/favorites') {
+      sendJson(res, 200, await favoriteFolders(state))
+      return
+    }
+
+    if (req.method === 'GET' && path === '/favorite') {
+      const id = Number(url.searchParams.get('id'))
+      if (!Number.isFinite(id) || id <= 0) throw new ApiError('缺少收藏夹 id', 400)
+      sendJson(res, 200, await favoriteItems(state, id, page, 20))
+      return
+    }
+
+    if (req.method === 'GET' && path === '/search') {
+      const keyword = (url.searchParams.get('keyword') ?? '').trim()
+      if (keyword === '') throw new ApiError('请输入要搜索的关键词', 400)
+      const result = await searchVideos(state, keyword, page)
+      sendJson(res, 200, { items: result.items, more: result.more, total: result.total, page })
+      return
+    }
+
+    if (req.method === 'GET' && path === '/popular') {
+      const result = await popularVideos(state, page)
+      sendJson(res, 200, { items: result.items, more: result.more, total: result.total, page })
+      return
+    }
+
+    throw new ApiError('未知接口', 404)
+  } catch (error) {
+    if (res.headersSent) {
+      res.destroy()
+      return
+    }
+    const status = error instanceof ApiError ? error.status : 500
+    sendJson(res, status, { error: error instanceof Error ? error.message : String(error) })
+  }
+}
+
+async function handleStream(state, req, res) {
+  try {
+    const url = new URL(req.url ?? '/', 'http://localhost')
+    const bvid = url.searchParams.get('bvid') ?? ''
+    if (!/^BV[0-9A-Za-z]{8,}$/.test(bvid)) throw new ApiError('缺少有效的 bvid', 400)
+    const cidParam = Number(url.searchParams.get('cid'))
+    const cid = Number.isFinite(cidParam) && cidParam > 0 ? cidParam : await resolveCid(state, bvid)
+    let audioUrl
+    try {
+      audioUrl = await resolveAudioUrl(state, bvid, cid)
+    } catch (error) {
+      throw error
+    }
+    await streamAudio(state, req, res, audioUrl)
+  } catch (error) {
+    if (res.headersSent) {
+      res.destroy()
+      return
+    }
+    const status = error instanceof ApiError ? error.status : 500
+    sendJson(res, status, { error: error instanceof Error ? error.message : String(error) })
+  }
+}
+
+export function apply(ctx) {
+  const state = createState(ctx)
+  state.restored = loadSession(ctx, state).then((session) => {
+    state.session = session
+    return session
+  }).catch(() => null)
+
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'prefix',
+    path: PREFIX,
+    handler: async (req, res) => {
+      await state.restored
+      await handleApi(ctx, state, req, res)
+    },
+  }), 'bili-music: api routes')
+
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: STREAM,
+    handler: async (req, res) => {
+      await state.restored
+      await handleStream(state, req, res)
+    },
+  }), 'bili-music: audio stream')
+}

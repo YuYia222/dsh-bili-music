@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Bilibili Music",
+    "description": "A Bilibili listening page in the left sidebar: follows, favorites, UP uploads, popular videos and search, plus batch favorite and playlists, with login and audio-only playback.",
+    "detail": "docs/DETAIL.md"
+  }
+}

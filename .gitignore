@@ -1,0 +1,9 @@
+node_modules/
+*.log
+*.tgz
+
+# 本地测试/临时文件
+99-tmp-*
+docs/.DS_Store
+.DS_Store
+Thumbs.db
