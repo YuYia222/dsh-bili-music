@@ -18,6 +18,8 @@ dsh plugin --profile desktop install git+https://github.com/YuYia222/dsh-bili-mu
 
 装完重启 DSH（或在「插件」里禁用再启用），左侧栏会出现 **B站音乐**。
 
+不想用命令行：到 [Releases](https://github.com/YuYia222/dsh-bili-music/releases) 下载源码 ZIP，解压后在 DSH →「插件」→「安装插件」里选择解压出的目录（里面有 `package.json`）。
+
 卸载：
 
 ```bash
