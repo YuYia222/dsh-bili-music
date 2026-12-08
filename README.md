@@ -1,6 +1,6 @@
 # B站音乐 · Bilibili Music for DeepSeek Harness
 
-给 [DeepSeek Harness](https://github.com/) 桌面版用的侧边栏插件：**在左侧栏里听 B 站，不加载视频画面**，登录一次就能同步关注、收藏夹和 UP 投稿，也支持热门、搜索、歌词、批量操作和本地歌单。
+给 DeepSeek Harness 桌面版用的侧边栏插件：**在左侧栏里听 B 站，不加载视频画面**，登录一次就能同步关注、收藏夹和 UP 投稿，也支持热门、搜索、歌词、批量操作和本地歌单。
 
 **当前版本：`1.0.0`** · [更新日志](CHANGELOG.md)
 
