@@ -14,7 +14,7 @@ window.__ModuleLoader__.load({
     const ID = '@local/dsh-bili-music'
     const KIND = 'bili-music'
     const API = '/bili-music/api'
-    const CLIENT_VERSION = '1.0.2'
+    const CLIENT_VERSION = '1.0.3'
 
     // Versions before 1.0.1 created a detached `new Audio()` with no id, so a
     // hot-reloaded client cannot find and stop it. If we are being evaluated
@@ -164,6 +164,8 @@ window.__ModuleLoader__.load({
       duration: 0,
       playing: false,
       buffering: false,
+      seeking: false,
+      seekToken: 0,
       error: '',
       failures: 0,
       listeners: new Set(),
@@ -201,6 +203,7 @@ window.__ModuleLoader__.load({
         document.body.appendChild(audio)
         audio.volume = this.volume
         audio.addEventListener('timeupdate', () => {
+          if (this.seeking) return
           this.time = audio.currentTime || 0
           this.emit()
         })
@@ -265,6 +268,8 @@ window.__ModuleLoader__.load({
         if (track === null) {
           audio.pause()
           audio.removeAttribute('src')
+          this.seekToken += 1
+          this.seeking = false
           this.time = 0
           this.duration = 0
           this.playing = false
@@ -272,6 +277,8 @@ window.__ModuleLoader__.load({
           return
         }
         this.error = ''
+        this.seekToken += 1
+        this.seeking = false
         this.time = 0
         this.duration = 0
         this.buffering = false
@@ -410,10 +417,26 @@ window.__ModuleLoader__.load({
 
       seek(seconds) {
         const audio = this.ensure()
-        if (Number.isFinite(seconds)) {
-          audio.currentTime = Math.max(0, seconds)
-          this.time = audio.currentTime
-          this.emit()
+        if (!Number.isFinite(seconds)) return
+        const duration = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : Infinity
+        const target = Math.max(0, Math.min(seconds, duration))
+        // Setting `audio.currentTime` can report 0 until the seek completes.
+        // Keep the requested position optimistically and ignore timeupdate
+        // events while the element is seeking, otherwise the controlled
+        // slider snaps back to 0 and can seek the track back to the start.
+        const token = ++this.seekToken
+        this.seeking = true
+        this.time = target
+        this.emit()
+        const clear = () => {
+          if (this.audio === audio && this.seekToken === token) this.seeking = false
+        }
+        try {
+          audio.addEventListener('seeked', clear, { once: true })
+          audio.currentTime = target
+          window.setTimeout(clear, 1200)
+        } catch {
+          clear()
         }
       },
 
@@ -770,16 +793,73 @@ window.__ModuleLoader__.load({
 
     // ------------------------------------------------------------------- body
 
+    function ProgressSlider({ time, duration, resetKey, onSeek }) {
+      const [drag, setDrag] = useState(null)
+      const barRef = useRef(null)
+      const max = Math.max(duration, 1)
+      useEffect(() => { setDrag(null) }, [resetKey, duration])
+      const shown = drag ?? Math.min(time, max)
+      const percent = Math.max(0, Math.min(100, (shown / max) * 100))
+      const valueAt = (event) => {
+        const box = barRef.current?.getBoundingClientRect()
+        if (box === undefined || box.width <= 0) return shown
+        return Math.max(0, Math.min(max, ((event.clientX - box.left) / box.width) * max))
+      }
+      const commit = (value) => {
+        setDrag(null)
+        onSeek(Math.max(0, Math.min(max, value)))
+      }
+      const keySeek = (event) => {
+        const keys = ['ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown']
+        if (!keys.includes(event.key)) return
+        event.preventDefault()
+        const step = event.key === 'ArrowLeft' || event.key === 'ArrowRight' ? 5 : max * 0.1
+        let next = shown
+        if (event.key === 'ArrowLeft') next -= step
+        if (event.key === 'ArrowRight') next += step
+        if (event.key === 'Home') next = 0
+        if (event.key === 'End') next = max
+        commit(next)
+      }
+      return h('div', {
+        className: 'bm-progress', ref: barRef, role: 'slider', tabIndex: 0,
+        'aria-label': '播放进度', 'aria-valuemin': 0, 'aria-valuemax': Math.round(max),
+        'aria-valuenow': Math.round(shown), 'aria-valuetext': `${durationText(shown)} / ${durationText(duration)}`,
+        onPointerDown: (event) => {
+          event.currentTarget.focus()
+          try { event.currentTarget.setPointerCapture(event.pointerId) } catch { /* not fatal */ }
+          setDrag(valueAt(event))
+          // Clicking (not dragging) should still commit on pointerup.
+          event.preventDefault()
+        },
+        onPointerMove: (event) => {
+          if (event.currentTarget.hasPointerCapture?.(event.pointerId)) setDrag(valueAt(event))
+        },
+        onPointerUp: (event) => {
+          const value = valueAt(event)
+          try { event.currentTarget.releasePointerCapture(event.pointerId) } catch { /* not fatal */ }
+          commit(value)
+        },
+        onPointerCancel: (event) => {
+          try { event.currentTarget.releasePointerCapture(event.pointerId) } catch { /* not fatal */ }
+          setDrag(null)
+        },
+        onKeyDown: keySeek,
+      },
+      h('div', { className: 'bm-progress-track', 'aria-hidden': true }, h('i', { style: { width: `${percent}%` } })),
+      h('span', { className: 'bm-progress-thumb', style: { left: `${percent}%` }, 'aria-hidden': true }))
+    }
+
     function PlayerBar({ snapshot, track, queueOpen, onToggleQueue, onCycleMode }) {
       const clock = usePlayerClock()
       const modeLabel = MODE_LABELS[snapshot.mode] ?? MODE_LABELS.list
       return h('div', { className: 'bm-player' },
         h('div', { className: 'bm-progress-row' },
-          h('input', {
-            className: 'bm-progress', type: 'range', min: 0, max: Math.max(clock.duration, 1), step: 0.1,
-            value: Math.min(clock.time, Math.max(clock.duration, 1)),
-            onChange: (event) => player.seek(Number(event.target.value)),
-            'aria-label': '播放进度',
+          h(ProgressSlider, {
+            time: clock.time,
+            duration: clock.duration,
+            resetKey: `${snapshot.index}:${track?.bvid ?? ''}`,
+            onSeek: (value) => player.seek(value),
           }),
           h('span', { className: 'bm-time' }, `${durationText(clock.time)} / ${durationText(clock.duration)}`)),
         h('div', { className: 'bm-player-main' },
@@ -2317,10 +2397,12 @@ window.__ModuleLoader__.load({
       .bm-auth-error { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 46px 18px; text-align: center; }
       .bm-player { flex: 0 0 auto; border-top: 1px solid var(--bm-line); background: #121319; padding: 0 8px 7px; }
       .bm-progress-row { display: flex; align-items: center; gap: 7px; height: 16px; padding: 0 2px; }
-      .bm-progress { flex: 1; height: 14px; margin: 0; background: transparent; cursor: pointer; accent-color: var(--bm-pink); }
-      .bm-progress::-webkit-slider-runnable-track { height: 3px; border-radius: 3px; background: rgba(255,255,255,.11); }
-      .bm-progress::-webkit-slider-thumb { -webkit-appearance: none; width: 8px; height: 8px; margin-top: -2.5px; border-radius: 50%; background: var(--bm-pink); opacity: 0; transition: opacity .15s; }
-      .bm-player:hover .bm-progress::-webkit-slider-thumb { opacity: 1; }
+      .bm-progress { position: relative; flex: 1; height: 14px; margin: 0 3px; cursor: pointer; touch-action: none; user-select: none; outline: none; }
+      .bm-progress-track { position: absolute; left: 0; right: 0; top: 50%; height: 3px; margin-top: -1.5px; border-radius: 3px; background: rgba(255,255,255,.11); overflow: hidden; }
+      .bm-progress-track i { display: block; height: 100%; border-radius: 3px; background: var(--bm-pink); transition: width .12s linear; }
+      .bm-progress-thumb { position: absolute; top: 50%; width: 9px; height: 9px; margin: -4.5px 0 0 -4.5px; border-radius: 50%; background: var(--bm-pink); opacity: 0; transition: opacity .15s; pointer-events: none; }
+      .bm-player:hover .bm-progress-thumb, .bm-progress:focus-visible .bm-progress-thumb, .bm-progress:active .bm-progress-thumb { opacity: 1; }
+      .bm-progress:focus-visible .bm-progress-track i { box-shadow: 0 0 0 1px rgba(251,114,153,.35); }
       .bm-time { min-width: 72px; text-align: right; font-size: 9px; color: #6f7380; font-variant-numeric: tabular-nums; }
       .bm-player-main { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
       .bm-player-info { display: flex; align-items: center; gap: 7px; min-width: 0; flex: 1; }
