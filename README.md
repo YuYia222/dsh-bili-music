@@ -2,7 +2,7 @@
 
 给 DeepSeek Harness 桌面版用的侧边栏插件：**在左侧栏里听 B 站，不加载视频画面**，登录一次就能同步关注、收藏夹和 UP 投稿，也支持热门、搜索、歌词、批量操作和本地歌单。
 
-**当前版本：`1.0.3`** · [更新日志](CHANGELOG.md)
+**当前版本：`1.0.4`** · [更新日志](CHANGELOG.md)
 
 ![B站音乐：发现页与底部播放条](docs/images/discover.png)
 
@@ -19,6 +19,16 @@ dsh plugin --profile desktop install git+https://github.com/YuYia222/dsh-bili-mu
 装完重启 DSH（或在「插件」里禁用再启用），左侧栏会出现 **B站音乐**。
 
 不想用命令行：到 [Releases](https://github.com/YuYia222/dsh-bili-music/releases) 下载源码 ZIP，解压后在 DSH →「插件」→「安装插件」里选择解压出的目录（里面有 `package.json`）。
+
+## 别人怎么更新
+
+固定地址始终指向最新 release，重新执行一次就会覆盖同一个插件包：
+
+```bash
+dsh plugin --profile desktop install https://github.com/YuYia222/dsh-bili-music/releases/latest/download/dsh-bili-music.tgz
+```
+
+也可以在 DSH →「插件」→「安装插件」里粘贴这个地址。更新不会动 `~/.dsh-bili-music` 里的登录态、收藏和歌单；装完刷新页面（或重启 DSH）即可，B站音乐标题旁能看到版本号。
 
 卸载：
 
@@ -79,19 +89,21 @@ dsh plugin --profile desktop remove @local/dsh-bili-music
 - 浏览器扫码登录依赖本机 `playwright-core`；没有时用页面内二维码即可，不影响其它功能。
 - B 站改版可能导致接口失效，需要等更新。
 
-## 如何更新
+## 从源码装 / 固定版本
 
-跟最新 `main`：
+想跟最新 `main`：
 
 ```bash
 dsh plugin --profile desktop install git+https://github.com/YuYia222/dsh-bili-music.git
 ```
 
-更新不会动你的登录态和本地歌单。想固定版本就装标签，例如：
+想固定版本就装标签，例如：
 
 ```bash
-dsh plugin --profile desktop install git+https://github.com/YuYia222/dsh-bili-music.git#v1.0.3
+dsh plugin --profile desktop install git+https://github.com/YuYia222/dsh-bili-music.git#v1.0.4
 ```
+
+这种方式也会保留登录态和本地歌单。
 
 ## 问题反馈
 

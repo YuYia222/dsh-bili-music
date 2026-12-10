@@ -14,7 +14,7 @@ window.__ModuleLoader__.load({
     const ID = '@local/dsh-bili-music'
     const KIND = 'bili-music'
     const API = '/bili-music/api'
-    const CLIENT_VERSION = '1.0.3'
+    const CLIENT_VERSION = '1.0.4'
 
     // Versions before 1.0.1 created a detached `new Audio()` with no id, so a
     // hot-reloaded client cannot find and stop it. If we are being evaluated
@@ -25,6 +25,12 @@ window.__ModuleLoader__.load({
       try {
         const previous = window.__dshBiliMusicVersion
         window.__dshBiliMusicVersion = CLIENT_VERSION
+        if (previous !== undefined && previous !== CLIENT_VERSION) {
+          // 热更新/重新加载到新版本时，让旧页面彻底换一份代码，避免旧组件
+          // 和旧事件处理器继续留着。
+          window.location.reload()
+          return
+        }
         if (previous === undefined && (document.querySelector('.bm-root') || document.querySelector('.bm-top-player'))) {
           window.location.reload()
         }
@@ -166,6 +172,9 @@ window.__ModuleLoader__.load({
       buffering: false,
       seeking: false,
       seekToken: 0,
+      seekTarget: null,
+      seekAt: 0,
+      seekRetries: 0,
       error: '',
       failures: 0,
       listeners: new Set(),
@@ -204,7 +213,24 @@ window.__ModuleLoader__.load({
         audio.volume = this.volume
         audio.addEventListener('timeupdate', () => {
           if (this.seeking) return
-          this.time = audio.currentTime || 0
+          const now = Date.now()
+          const time = audio.currentTime || 0
+          if (this.seekTarget !== null) {
+            const recent = now - this.seekAt < 2500
+            // 有些浏览器 seek 后会先抛一次 0/旧位置的 timeupdate。
+            // 在目标位置稳定之前忽略这种向后跳，必要时再补一次 seek。
+            if (recent && time < this.seekTarget - 1.5) {
+              this.time = this.seekTarget
+              this.emit()
+              if (this.seekRetries < 2) {
+                this.seekRetries += 1
+                try { audio.currentTime = this.seekTarget } catch { /* not fatal */ }
+              }
+              return
+            }
+            if (!recent || Math.abs(time - this.seekTarget) < 1) this.seekTarget = null
+          }
+          this.time = time
           this.emit()
         })
         audio.addEventListener('durationchange', () => {
@@ -270,6 +296,8 @@ window.__ModuleLoader__.load({
           audio.removeAttribute('src')
           this.seekToken += 1
           this.seeking = false
+          this.seekTarget = null
+          this.seekRetries = 0
           this.time = 0
           this.duration = 0
           this.playing = false
@@ -279,6 +307,8 @@ window.__ModuleLoader__.load({
         this.error = ''
         this.seekToken += 1
         this.seeking = false
+        this.seekTarget = null
+        this.seekRetries = 0
         this.time = 0
         this.duration = 0
         this.buffering = false
@@ -418,14 +448,19 @@ window.__ModuleLoader__.load({
       seek(seconds) {
         const audio = this.ensure()
         if (!Number.isFinite(seconds)) return
-        const duration = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : Infinity
-        const target = Math.max(0, Math.min(seconds, duration))
+        // 时长还没加载出来时拖动没有意义，而且设 currentTime 会被媒体元素
+        // 当成“从头开始”。等 metadata 到了再允许 seek。
+        if (!Number.isFinite(audio.duration) || audio.duration <= 0) return
+        const target = Math.max(0, Math.min(seconds, audio.duration))
         // Setting `audio.currentTime` can report 0 until the seek completes.
         // Keep the requested position optimistically and ignore timeupdate
         // events while the element is seeking, otherwise the controlled
         // slider snaps back to 0 and can seek the track back to the start.
         const token = ++this.seekToken
         this.seeking = true
+        this.seekTarget = target
+        this.seekAt = Date.now()
+        this.seekRetries = 0
         this.time = target
         this.emit()
         const clear = () => {
@@ -807,6 +842,7 @@ window.__ModuleLoader__.load({
       }
       const commit = (value) => {
         setDrag(null)
+        if (!(duration > 0)) return
         onSeek(Math.max(0, Math.min(max, value)))
       }
       const keySeek = (event) => {
@@ -1979,7 +2015,8 @@ window.__ModuleLoader__.load({
       }
 
       const header = me !== null ? h('div', { className: 'bm-header' },
-        h('div', { className: 'bm-brand' }, h(Logo, { size: 22 }), h('span', null, 'B站音乐')),
+        h('div', { className: 'bm-brand' }, h(Logo, { size: 22 }), h('span', null, 'B站音乐'),
+          h('span', { className: 'bm-ver', title: '客户端版本' }, `v${CLIENT_VERSION}`)),
         h('div', { className: 'bm-header-actions' },
           batchContext !== null && !selectMode ? h('button', {
             className: 'bm-icon-btn bm-batch-toggle', type: 'button', title: '批量选择歌曲',
@@ -2206,6 +2243,7 @@ window.__ModuleLoader__.load({
       }
       .bm-header { height: 42px; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 10px 0 12px; border-bottom: 1px solid var(--bm-line); flex: 0 0 auto; }
       .bm-brand { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 13px; font-weight: 650; letter-spacing: .2px; }
+      .bm-ver { color: #5f6472; font-size: 9px; font-weight: 500; letter-spacing: 0; }
       .bm-header-actions { display: flex; align-items: center; gap: 4px; }
       .bm-user { display: grid; place-items: center; padding: 1px; border: 1px solid transparent; border-radius: 50%; background: none; cursor: pointer; }
       .bm-user:hover { border-color: var(--bm-pink); }
