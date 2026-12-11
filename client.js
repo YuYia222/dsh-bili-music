@@ -14,7 +14,7 @@ window.__ModuleLoader__.load({
     const ID = '@local/dsh-bili-music'
     const KIND = 'bili-music'
     const API = '/bili-music/api'
-    const CLIENT_VERSION = '1.0.5'
+    const CLIENT_VERSION = '1.0.6'
 
     // Versions before 1.0.1 created a detached `new Audio()` with no id, so a
     // hot-reloaded client cannot find and stop it. If we are being evaluated
@@ -174,6 +174,8 @@ window.__ModuleLoader__.load({
       seekToken: 0,
       seekTarget: null,
       seekAt: 0,
+      lastSeekTarget: null,
+      lastSeekAt: 0,
       seekRetries: 0,
       pendingSeek: null,
       pendingSeekRatio: null,
@@ -218,6 +220,16 @@ window.__ModuleLoader__.load({
           if (this.seeking) return
           const now = Date.now()
           const time = audio.currentTime || 0
+          // 有些媒体栈在 seek 完成后还会补发一条 currentTime=0 的旧事件。
+          // 播放中且刚 seek 过时，把这种“假归零”拉回目标位置，而不是让
+          // 进度条真的回到 0。
+          if (!audio.paused && this.lastSeekTarget !== null && this.lastSeekTarget > 3
+            && now - this.lastSeekAt < 5000 && time < 1) {
+            this.time = this.lastSeekTarget
+            this.emit()
+            try { audio.currentTime = this.lastSeekTarget } catch { /* not fatal */ }
+            return
+          }
           if (this.seekTarget !== null) {
             const recent = now - this.seekAt < 2500
             // 有些浏览器 seek 后会先抛一次 0/旧位置的 timeupdate。
@@ -320,6 +332,8 @@ window.__ModuleLoader__.load({
           this.seeking = false
           this.seekTarget = null
           this.seekRetries = 0
+          this.lastSeekTarget = null
+          this.lastSeekAt = 0
           this.pendingSeek = null
           this.pendingSeekRatio = null
           this.seekNearEndAt = 0
@@ -482,6 +496,8 @@ window.__ModuleLoader__.load({
           // 连歌曲时长都不知道：先记住位置，等 metadata 到了再跳。
           this.pendingSeek = Math.max(0, seconds)
           this.pendingSeekRatio = null
+          this.lastSeekTarget = this.pendingSeek
+          this.lastSeekAt = Date.now()
           this.time = this.pendingSeek
           this.emit()
           return
@@ -494,6 +510,8 @@ window.__ModuleLoader__.load({
           // 时长是接口给的，音频还没 metadata：先显示目标位置，等能 seek 了再补。
           this.pendingSeek = target
           this.seekNearEndAt = nearEnd ? Date.now() : 0
+          this.lastSeekTarget = target
+          this.lastSeekAt = Date.now()
           this.time = target
           this.emit()
           return
@@ -506,6 +524,8 @@ window.__ModuleLoader__.load({
         this.seeking = true
         this.seekTarget = target
         this.seekAt = Date.now()
+        this.lastSeekTarget = target
+        this.lastSeekAt = this.seekAt
         this.seekRetries = 0
         this.pendingSeek = null
         this.pendingSeekRatio = null
@@ -898,17 +918,31 @@ window.__ModuleLoader__.load({
 
     function ProgressSlider({ time, duration, resetKey, onSeek }) {
       const [drag, setDrag] = useState(null)
+      const dragRef = useRef(null)
       const barRef = useRef(null)
       const max = Math.max(duration, 1)
-      useEffect(() => { setDrag(null) }, [resetKey, duration])
+      useEffect(() => {
+        dragRef.current = null
+        setDrag(null)
+      }, [resetKey])
       const shown = drag ?? Math.min(time, max)
       const percent = Math.max(0, Math.min(100, (shown / max) * 100))
+      const updateDrag = (value) => {
+        dragRef.current = value
+        setDrag(value)
+      }
       const valueAt = (event) => {
         const box = barRef.current?.getBoundingClientRect()
         if (box === undefined || box.width <= 0) return shown
-        return Math.max(0, Math.min(max, ((event.clientX - box.left) / box.width) * max))
+        const clientX = Number(event.clientX)
+        // 鼠标被拖出窗口/指针捕获丢失时，Electron 可能给一个 0 或 NaN 的
+        // clientX；如果照着算会得到 0，表现为“一松手就归零”。此时退回
+        // 最后一次有效拖动位置。
+        if (!Number.isFinite(clientX) || clientX <= 0) return dragRef.current ?? shown
+        return Math.max(0, Math.min(max, ((clientX - box.left) / box.width) * max))
       }
       const commit = (value) => {
+        dragRef.current = null
         setDrag(null)
         onSeek(Math.max(0, Math.min(max, value)))
       }
@@ -931,20 +965,23 @@ window.__ModuleLoader__.load({
         onPointerDown: (event) => {
           event.currentTarget.focus()
           try { event.currentTarget.setPointerCapture(event.pointerId) } catch { /* not fatal */ }
-          setDrag(valueAt(event))
+          updateDrag(valueAt(event))
           // Clicking (not dragging) should still commit on pointerup.
           event.preventDefault()
         },
         onPointerMove: (event) => {
-          if (event.currentTarget.hasPointerCapture?.(event.pointerId)) setDrag(valueAt(event))
+          if (event.currentTarget.hasPointerCapture?.(event.pointerId)) updateDrag(valueAt(event))
         },
         onPointerUp: (event) => {
-          const value = valueAt(event)
+          // 用最后一次有效的拖动位置，不要用 pointerup 的坐标重算：
+          // 指针在窗口外松开时，坐标可能是 0/NaN。
+          const value = dragRef.current ?? valueAt(event)
           try { event.currentTarget.releasePointerCapture(event.pointerId) } catch { /* not fatal */ }
           commit(value)
         },
         onPointerCancel: (event) => {
           try { event.currentTarget.releasePointerCapture(event.pointerId) } catch { /* not fatal */ }
+          dragRef.current = null
           setDrag(null)
         },
         onKeyDown: keySeek,
