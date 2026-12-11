@@ -14,7 +14,19 @@ window.__ModuleLoader__.load({
     const ID = '@local/dsh-bili-music'
     const KIND = 'bili-music'
     const API = '/bili-music/api'
-    const CLIENT_VERSION = '1.0.8'
+    const CLIENT_VERSION = '1.0.9'
+    // In the desktop shell the page is a custom-protocol origin. Its forwarding
+    // layer drops Content-Length, so a media element cannot seek: setting
+    // currentTime snaps back to 0. Fetching the same track through the page's
+    // normal fetch path and turning it into a Blob URL gives Chromium a local,
+    // seekable resource instead.
+    const DESKTOP_BLOB = location.protocol === 'dsh-app:' || typeof globalThis.__DSH_TRANSPORT__?.streamBaseUrl === 'string'
+    let blobUrl = ''
+    let blobAbort = null
+
+    function streamUrl(track) {
+      return `${API}/stream?bvid=${encodeURIComponent(track.bvid)}`
+    }
 
     // Versions before 1.0.1 created a detached `new Audio()` with no id, so a
     // hot-reloaded client cannot find and stop it. If we are being evaluated
@@ -397,6 +409,14 @@ window.__ModuleLoader__.load({
         if (track === null) {
           audio.pause()
           audio.removeAttribute('src')
+          if (blobAbort !== null) {
+            blobAbort.abort()
+            blobAbort = null
+          }
+          if (blobUrl !== '') {
+            URL.revokeObjectURL(blobUrl)
+            blobUrl = ''
+          }
           this.seekToken += 1
           this.seeking = false
           this.seekTarget = null
@@ -426,17 +446,68 @@ window.__ModuleLoader__.load({
         this.time = 0
         this.duration = 0
         this.buffering = false
-        audio.src = `${API}/stream?bvid=${encodeURIComponent(track.bvid)}`
-        if (autoplay) {
-          audio.play().catch((error) => {
-            this.playing = false
-            this.buffering = false
-            this.error = error.name === 'NotAllowedError' ? '点一下播放按钮开始' : '这个视频暂时无法播放'
-            this.emit()
-          })
+        this.wantPlay = autoplay
+        audio.pause()
+        if (blobAbort !== null) {
+          blobAbort.abort()
+          blobAbort = null
+        }
+        const token = (this.sourceToken = (this.sourceToken ?? 0) + 1)
+        if (DESKTOP_BLOB) {
+          this.loadBlob(track, autoplay, token)
+        } else {
+          audio.src = streamUrl(track)
+          if (autoplay) {
+            audio.play().catch((error) => {
+              this.playing = false
+              this.buffering = false
+              this.error = error.name === 'NotAllowedError' ? '点一下播放按钮开始' : '这个视频暂时无法播放'
+              this.emit()
+            })
+          }
         }
         this.emit()
         this.mediaSession(track)
+      },
+
+      loadBlob(track, autoplay, token) {
+        const controller = new AbortController()
+        blobAbort = controller
+        this.buffering = true
+        this.playing = false
+        this.emit()
+        fetch(streamUrl(track), { credentials: 'same-origin', signal: controller.signal })
+          .then(async (response) => {
+            if (!response.ok) throw new Error(`音频加载失败（HTTP ${response.status}）`)
+            const type = response.headers.get('content-type') || 'audio/mp4'
+            return { type, buffer: await response.arrayBuffer() }
+          })
+          .then(({ type, buffer }) => {
+            if (token !== this.sourceToken || this.audio === null) return
+            const next = URL.createObjectURL(new Blob([buffer], { type }))
+            if (blobUrl !== '') URL.revokeObjectURL(blobUrl)
+            blobUrl = next
+            blobAbort = null
+            const audio = this.ensure()
+            audio.src = next
+            this.buffering = false
+            this.emit()
+            if (this.wantPlay) {
+              audio.play().catch((error) => {
+                this.playing = false
+                this.buffering = false
+                this.error = error.name === 'NotAllowedError' ? '点一下播放按钮开始' : '这个视频暂时无法播放'
+                this.emit()
+              })
+            }
+          })
+          .catch((error) => {
+            if (error?.name === 'AbortError' || token !== this.sourceToken) return
+            this.buffering = false
+            this.playing = false
+            this.error = error instanceof Error ? error.message : '这个视频暂时无法播放'
+            this.emit()
+          })
       },
 
       mediaSession(track) {
@@ -494,6 +565,14 @@ window.__ModuleLoader__.load({
       dispose() {
         const audio = this.audio
         this.audio = null
+        if (blobAbort !== null) {
+          blobAbort.abort()
+          blobAbort = null
+        }
+        if (blobUrl !== '') {
+          URL.revokeObjectURL(blobUrl)
+          blobUrl = ''
+        }
         retireAudioElement(audio)
         this.playing = false
         this.buffering = false
