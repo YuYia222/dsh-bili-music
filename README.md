@@ -2,7 +2,7 @@
 
 给 DeepSeek Harness 桌面版用的侧边栏插件：**在左侧栏里听 B 站，不加载视频画面**，登录一次就能同步关注、收藏夹和 UP 投稿，也支持热门、搜索、歌词、批量操作和本地歌单。
 
-**当前版本：`1.0.9`** · [更新日志](CHANGELOG.md)
+**当前版本：`1.1.0`** · [更新日志](CHANGELOG.md)
 
 ![B站音乐：发现页与底部播放条](docs/images/discover.png)
 
@@ -44,6 +44,7 @@ dsh plugin --profile desktop remove @local/dsh-bili-music
 | **收藏夹** | 读取你的 B 站收藏夹与收藏内容，可整夹播放 |
 | **发现** | B 站热门视频 + 关键词搜索；点作者可直接进任意 UP 的投稿页，不需要先关注 |
 | **只放声音** | 自动解析视频的音频流，由本机 DSH Host 代理播放，不渲染视频 |
+| **本地缓存与下载** | 听过的音频缓存 24 小时；每首歌可单独下载到本地，播放时优先读本地文件 |
 | **歌词** | 读取 B 站 CC 字幕，按播放进度高亮，点歌词可跳转 |
 | **播放模式** | 列表循环 / 单曲循环 / 随机播放，选择会记住 |
 | **本地收藏与歌单** | 把任意视频收进插件收藏，自建歌单，支持改名、删除、拖动排序 |
@@ -68,7 +69,8 @@ dsh plugin --profile desktop remove @local/dsh-bili-music
 2. 页面中间会出现二维码，用手机 B 站 App 扫码登录；也可以点 **在浏览器中扫码登录**，在独立的 Edge 窗口里扫码（需要本机装有 `playwright-core`，没有就用页面里的二维码）。
 3. 登录后默认进入 **关注**。点 UP 进详情；点 **收藏** 看 B 站收藏夹；点 **发现** 看热门或搜索。
 4. 点任意一首开始播放。底部是播放条，右下角按钮打开播放队列抽屉；播放条右侧的循环按钮切换三种模式。
-5. 点 **歌词** 看字幕；点 **我的** 管理插件收藏和歌单。
+5. 每首歌右边的下载按钮可以把音频存到本地；「我的」页能看到下载目录和缓存占用。
+6. 点 **歌词** 看字幕；点 **我的** 管理插件收藏、歌单和本地文件。
 
 > 搜索到没关注的 UP：在「发现」里搜视频 → 点结果里的作者名，就进入 TA 的投稿页。
 
@@ -76,6 +78,7 @@ dsh plugin --profile desktop remove @local/dsh-bili-music
 
 - **登录会保存在本机**：凭证同时写入 DSH 凭据存储和 `~/.dsh-bili-music/session.json`（权限 0600）。重启 DSH 会从两边取较新的一份恢复，不用每次扫码；只有 B 站会话过期或你手动退出才需要重登。
 - **插件收藏/歌单**存在 `~/.dsh-bili-music/library.json`，与 B 站账号里的收藏夹互不影响。
+- **本地音频**默认放 `F:\deepSeekHarness\另一个我\B站音乐`（没有这个目录时用 `~/Downloads\B站音乐`，也可用 `DSH_BILI_MUSIC_DIR` 指定）。`cache/` 里的缓存 24 小时没再用会自动清掉；`downloads/` 里手动下载的文件不会自动删除。
 - **没有作者服务器，没有遥测**。插件只向 `bilibili.com` / `hdslb.com` / `bilivideo.com` 等 B 站域名发请求；音频由你本机的 DSH Host 代理，不经过第三方。
 - 扫码登录获得的是 B 站网页端同一份登录态；在插件里退出只会清除插件保存的登录态，不会退出你浏览器里的 B 站网页登录。
 - 数据都在你自己的电脑上。卸载插件不会自动删除 `~/.dsh-bili-music/`，需要的话手动删。
@@ -100,7 +103,7 @@ dsh plugin --profile desktop install git+https://github.com/YuYia222/dsh-bili-mu
 想固定版本就装标签，例如：
 
 ```bash
-dsh plugin --profile desktop install git+https://github.com/YuYia222/dsh-bili-music.git#v1.0.9
+dsh plugin --profile desktop install git+https://github.com/YuYia222/dsh-bili-music.git#v1.1.0
 ```
 
 这种方式也会保留登录态和本地歌单。

@@ -14,7 +14,7 @@ window.__ModuleLoader__.load({
     const ID = '@local/dsh-bili-music'
     const KIND = 'bili-music'
     const API = '/bili-music/api'
-    const CLIENT_VERSION = '1.0.9'
+    const CLIENT_VERSION = '1.1.0'
     // In the desktop shell the page is a custom-protocol origin. Its forwarding
     // layer drops Content-Length, so a media element cannot seek: setting
     // currentTime snaps back to 0. Fetching the same track through the page's
@@ -101,6 +101,14 @@ window.__ModuleLoader__.load({
         return `${m}:${String(s).padStart(2, '0')}`
       }
       return typeof value === 'string' ? value : ''
+    }
+
+    function sizeText(bytes) {
+      const value = Math.max(0, Number(bytes) || 0)
+      if (value < 1024) return `${value} B`
+      if (value < 1024 * 1024) return `${(value / 1024).toFixed(0)} KB`
+      if (value < 1024 * 1024 * 1024) return `${(value / 1024 / 1024).toFixed(1)} MB`
+      return `${(value / 1024 / 1024 / 1024).toFixed(1)} GB`
     }
 
     function fromVideo(video, fallbackAuthor) {
@@ -846,6 +854,7 @@ window.__ModuleLoader__.load({
       chevron: 'M9 6l6 6-6 6-1.4-1.4L12.2 12 7.6 7.4z',
       repeat: 'M7 7h10v3l4-4-4-4v3H5v6h2V7zm10 10H7v-3l-4 4 4 4v-3h12v-6h-2v4z',
       shuffle: 'M10.59 9.17L5.41 4 4 5.41l5.17 5.17 1.42-1.41zM14.5 4l2.04 2.04L4 18.59 5.41 20 17.96 7.46 20 9.5V4h-5.5zm.33 9.41l-1.41 1.41 3.13 3.13L14.5 20H20v-5.5l-2.04 2.04-3.13-3.13z',
+      download: 'M5 20h14v-2H5v2zM19 9h-4V3H9v6H5l7 7 7-7z',
     }
 
     function Icon({ name, size = 16 }) {
@@ -884,6 +893,7 @@ window.__ModuleLoader__.load({
       },
       library: { favorites: [], playlists: [], loading: true, error: '' },
       lyrics: { items: [], loading: false, error: '', message: '', bvid: '', language: '' },
+      media: { downloads: [], cache: { count: 0, bytes: 0 }, root: '', cachePath: '', downloadPath: '', cacheTtlMs: 0, loading: true, error: '' },
     }
 
     // ----------------------------------------------------------------- pieces
@@ -935,7 +945,7 @@ window.__ModuleLoader__.load({
         onRetry ? h('button', { className: 'bm-link', type: 'button', onClick: onRetry }, '重试') : null)
     }
 
-    function TrackRow({ track, index, active, playing, onPlay, onAdd, onAuthor, favorite, onFavorite, onRemove, drag, selectable = false, selected = false, onSelect }) {
+    function TrackRow({ track, index, active, playing, onPlay, onAdd, onAuthor, favorite, onFavorite, onRemove, downloaded = false, downloading = false, onDownload, drag, selectable = false, selected = false, onSelect }) {
       const activate = () => {
         if (selectable) onSelect?.()
         else onPlay(index)
@@ -979,6 +989,11 @@ window.__ModuleLoader__.load({
         title: favorite ? '取消收藏' : '收藏到我的音乐', 'aria-pressed': Boolean(favorite),
         onClick: (event) => { event.stopPropagation(); onFavorite(track) },
       }, favorite ? '♥' : '♡') : null,
+      !selectable && onDownload ? h('button', {
+        className: `bm-icon-btn bm-dl${downloaded ? ' is-on' : ''}`, type: 'button',
+        title: downloaded ? '已下载到本地' : '下载到本地', disabled: downloading,
+        onClick: (event) => { event.stopPropagation(); onDownload(track) },
+      }, downloading ? '…' : h(Icon, { name: downloaded ? 'check' : 'download', size: 14 })) : null,
       !selectable && onAdd ? h('button', {
         className: 'bm-icon-btn bm-add', type: 'button', title: '加入队列或歌单',
         onClick: (event) => { event.stopPropagation(); onAdd(track) },
@@ -1232,6 +1247,8 @@ window.__ModuleLoader__.load({
       const [favItems, setFavItems] = useState(EMPTY.favoriteItems)
       const [discover, setDiscover] = useState(EMPTY.discover)
       const [library, setLibrary] = useState(EMPTY.library)
+      const [media, setMedia] = useState(EMPTY.media)
+      const [downloading, setDownloading] = useState(() => new Set())
       const [lyrics, setLyrics] = useState(EMPTY.lyrics)
       const [mineView, setMineView] = useState(null)
       const [addTarget, setAddTarget] = useState(null)
@@ -1299,6 +1316,79 @@ window.__ModuleLoader__.load({
         }
       }, [])
 
+      const loadMedia = useCallback(async () => {
+        setMedia((previous) => ({ ...previous, loading: true, error: '' }))
+        try {
+          const result = await request('/media')
+          if (!alive.current) return
+          setMedia({
+            downloads: Array.isArray(result.downloads) ? result.downloads : [],
+            cache: result.cache ?? { count: 0, bytes: 0 },
+            root: result.root ?? '',
+            cachePath: result.cachePath ?? '',
+            downloadPath: result.downloadPath ?? '',
+            cacheTtlMs: Number(result.cacheTtlMs) || 0,
+            loading: false,
+            error: '',
+          })
+        } catch (error) {
+          if (!alive.current) return
+          setMedia((previous) => ({ ...previous, loading: false, error: error.message }))
+        }
+      }, [])
+
+      const downloadTrack = useCallback(async (target) => {
+        if (!target?.bvid) return
+        if (media.downloads.some((item) => item.bvid === target.bvid)) {
+          showToast('已经下载过了')
+          return
+        }
+        if (downloading.has(target.bvid)) return
+        setDownloading((previous) => {
+          const next = new Set(previous)
+          next.add(target.bvid)
+          return next
+        })
+        try {
+          const result = await request('/download', {
+            method: 'POST',
+            body: { bvid: target.bvid, title: target.title, cid: target.cid },
+          })
+          if (!alive.current) return
+          showToast(`已下载：${result.item?.title ?? target.title}`)
+          await loadMedia()
+        } catch (error) {
+          if (alive.current) showToast(error.message)
+        } finally {
+          if (alive.current) {
+            setDownloading((previous) => {
+              const next = new Set(previous)
+              next.delete(target.bvid)
+              return next
+            })
+          }
+        }
+      }, [media.downloads, downloading, showToast, loadMedia])
+
+      const openDownloads = useCallback(async () => {
+        try {
+          await request('/media/open', { method: 'POST' })
+        } catch (error) {
+          showToast(error.message)
+        }
+      }, [showToast])
+
+      const clearCache = useCallback(async () => {
+        try {
+          const result = await request('/cache/clear', { method: 'POST' })
+          if (!alive.current) return
+          showToast(result.removed > 0 ? `已清理 ${result.removed} 首缓存` : '缓存已经是空的')
+          await loadMedia()
+        } catch (error) {
+          if (alive.current) showToast(error.message)
+        }
+      }, [showToast, loadMedia])
+
       const loadLyrics = useCallback(async (target) => {
         if (target === null) {
           setLyrics(EMPTY.lyrics)
@@ -1353,6 +1443,7 @@ window.__ModuleLoader__.load({
 
       useEffect(() => { loadMe() }, [loadMe])
       useEffect(() => { loadLibrary() }, [loadLibrary])
+      useEffect(() => { loadMedia() }, [loadMedia])
 
       const startBrowserLogin = useCallback(async () => {
         setBrowserLogin('starting')
@@ -1979,6 +2070,12 @@ window.__ModuleLoader__.load({
 
       const upcoming = snapshot.queue.slice(snapshot.index + 1)
       const favoriteSet = new Set(library.favorites.map((entry) => entry.bvid))
+      const downloadedSet = new Set(media.downloads.map((entry) => entry.bvid))
+      const downloadProps = (target) => ({
+        downloaded: downloadedSet.has(target.bvid),
+        downloading: downloading.has(target.bvid),
+        onDownload: downloadTrack,
+      })
 
       const queuePanel = h('div', { className: 'bm-queue-panel' },
         snapshot.queue.length === 0 ? h(Empty, {
@@ -2037,6 +2134,7 @@ window.__ModuleLoader__.load({
             h('div', { className: 'bm-list' }, up.items.filter(playableVideo).map((video, index) => h(TrackRow, {
               key: video.bvid, track: tracks[index], index,
               ...batchProps(video),
+              ...downloadProps(video),
               active: track?.bvid === video.bvid, playing: snapshot.playing,
               onPlay: () => playList(tracks, index), onAdd: openAddDialog,
               favorite: favoriteSet.has(video.bvid), onFavorite: toggleFavorite,
@@ -2104,6 +2202,7 @@ window.__ModuleLoader__.load({
               h('div', { className: 'bm-list' }, tracks.map((item, index) => h(TrackRow, {
                 key: item.bvid, track: item, index,
                 ...batchProps(item),
+              ...downloadProps(item),
                 active: track?.bvid === item.bvid, playing: snapshot.playing,
                 onPlay: () => playList(tracks, index), onAdd: openAddDialog,
                 favorite: favoriteSet.has(item.bvid), onFavorite: toggleFavorite,
@@ -2133,6 +2232,23 @@ window.__ModuleLoader__.load({
             const playlists = library.playlists
             view = h('div', { className: 'bm-section' },
               h(ErrorBanner, { message: library.error, onRetry: loadLibrary }),
+              h('div', { className: 'bm-media-card' },
+                h('div', { className: 'bm-media-title' },
+                  h(Icon, { name: 'download', size: 15 }), h('span', null, '本地缓存与下载')),
+                h('div', { className: 'bm-media-path', title: media.downloadPath || media.root || '' },
+                  media.loading ? '正在读取下载目录…' : (media.downloadPath || media.root || '下载目录')),
+                h('div', { className: 'bm-media-stats' },
+                  `${(media.downloads ?? []).length} 首已下载 · 缓存 ${media.cache?.count ?? 0} 首 / ${sizeText(media.cache?.bytes ?? 0)}`),
+                h('div', { className: 'bm-media-note' }, '缓存 1 天没再用会自动清掉；下载的文件会一直保留。'),
+                media.error ? h('div', { className: 'bm-media-note bm-media-error' }, media.error) : null,
+                h('div', { className: 'bm-media-actions' },
+                  h('button', { className: 'bm-btn small', type: 'button', onClick: openDownloads }, '打开下载文件夹'),
+                  h('button', {
+                    className: 'bm-link', type: 'button',
+                    disabled: (media.cache?.count ?? 0) === 0,
+                    onClick: clearCache,
+                  }, '清空缓存'),
+                  h('button', { className: 'bm-link', type: 'button', onClick: loadMedia }, '刷新'))),
               library.loading && favorites.length === 0 && playlists.length === 0 ? h(Skeleton, { rows: 4 }) : null,
               h('div', { className: 'bm-mine-head' },
                 h('span', null, '我收藏的'), h('span', { className: 'bm-count' }, `${favorites.length} 首`)),
@@ -2143,6 +2259,7 @@ window.__ModuleLoader__.load({
               favorites.length > 0 ? h('div', { className: 'bm-list' }, favorites.map((item, index) => h(TrackRow, {
                 key: item.bvid, track: item, index,
                 ...batchProps(item),
+              ...downloadProps(item),
                 active: track?.bvid === item.bvid, playing: snapshot.playing,
                 onPlay: () => playList(favorites, index), onAdd: openAddDialog,
                 favorite: true, onFavorite: toggleFavorite,
@@ -2217,6 +2334,7 @@ window.__ModuleLoader__.load({
             h('div', { className: 'bm-list' }, favItems.items.filter(playableVideo).map((video, index) => h(TrackRow, {
               key: `${video.bvid}:${index}`, track: tracks[index], index,
               ...batchProps(tracks[index]),
+              ...downloadProps(tracks[index]),
               active: track?.bvid === video.bvid, playing: snapshot.playing,
               onPlay: () => playList(tracks, index), onAdd: openAddDialog,
               favorite: favoriteSet.has(video.bvid), onFavorite: toggleFavorite,
@@ -2276,6 +2394,7 @@ window.__ModuleLoader__.load({
           h('div', { className: 'bm-list' }, source.filter(playableVideo).map((video, index) => h(TrackRow, {
             key: `${video.bvid}:${index}`, track: tracks[index], index,
             ...batchProps(tracks[index]),
+              ...downloadProps(tracks[index]),
             active: track?.bvid === video.bvid, playing: snapshot.playing,
             onPlay: () => playList(tracks, index), onAdd: openAddDialog,
             favorite: favoriteSet.has(video.bvid), onFavorite: toggleFavorite,
@@ -2593,6 +2712,19 @@ window.__ModuleLoader__.load({
       .bm-fav { width: 24px; height: 24px; padding-bottom: 2px; color: #777c8a; font-size: 16px; line-height: 1; opacity: .65; }
       .bm-fav:hover { color: #ff9cba; opacity: 1; background: transparent; }
       .bm-fav.is-on { color: var(--bm-pink); opacity: 1; }
+      .bm-dl { width: 24px; height: 24px; opacity: .55; transition: opacity .12s; }
+      .bm-track:hover .bm-dl { opacity: .9; }
+      .bm-dl:hover { opacity: 1; background: transparent; color: #9fe8c4; }
+      .bm-dl.is-on { color: #6ee7a8; opacity: .95; }
+      .bm-dl:disabled { opacity: .5; cursor: default; }
+      .bm-media-card { margin: 8px 2px 8px; padding: 10px 11px; border: 1px solid rgba(255,255,255,.08); border-radius: 10px; background: rgba(255,255,255,.025); }
+      .bm-media-title { display: flex; align-items: center; gap: 6px; color: #d8dae3; font-size: 11.5px; font-weight: 650; }
+      .bm-media-path { margin-top: 5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #8d92a2; font-size: 10px; }
+      .bm-media-stats { margin-top: 3px; color: #707584; font-size: 10px; }
+      .bm-media-note { margin-top: 4px; color: #5f6472; font-size: 9.5px; line-height: 1.5; }
+      .bm-media-error { color: #ff9fa8; }
+      .bm-media-actions { display: flex; align-items: center; gap: 12px; margin-top: 8px; }
+      .bm-media-actions .bm-btn.small { padding: 5px 9px; font-size: 10px; }
       .bm-mode-one { position: absolute; top: 1px; right: 2px; padding: 0 2px; border-radius: 4px; background: var(--bm-pink); color: #fff; font-size: 7px; font-weight: 800; line-height: 1.35; }
       .bm-lyrics-section { padding-bottom: 8px; }
       .bm-lyrics-head { display: flex; align-items: center; gap: 10px; padding: 2px 4px 10px; }

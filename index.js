@@ -6,12 +6,15 @@
  * /bili-music/api. Audio is streamed through /bili-music/api/stream so the
  * browser never has to send a Referer it is not allowed to set.
  */
+import { spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
+import { existsSync, createReadStream, createWriteStream } from 'node:fs'
 import { createRequire } from 'node:module'
-import { chmod, mkdir, readFile, rename, writeFile, appendFile } from 'node:fs/promises'
+import { chmod, copyFile, mkdir, readFile, readdir, rename, rm, stat, unlink, utimes, writeFile, appendFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { Readable } from 'node:stream'
+import { Readable, PassThrough } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
 
 const require = createRequire(import.meta.url)
 const qrcode = require('./qrcode.cjs')
@@ -29,6 +32,26 @@ const DATA_DIR = join(homedir(), '.dsh-bili-music')
 const SESSION_FILE = join(DATA_DIR, 'session.json')
 const LIBRARY_FILE = join(DATA_DIR, 'library.json')
 const TRACE_FILE = join(DATA_DIR, 'trace.log')
+
+function chooseMediaRoot() {
+  const custom = (process.env.DSH_BILI_MUSIC_DIR ?? '').trim()
+  if (custom !== '') return custom
+  // 用户把媒体放在 F 盘；存在这个目录时优先用它，不把音频塞进 C 盘用户目录。
+  if (process.platform === 'win32') {
+    try {
+      if (existsSync('F:\\deepSeekHarness\\另一个我')) return 'F:\\deepSeekHarness\\另一个我\\B站音乐'
+    } catch {
+      // Fall through to the portable default.
+    }
+  }
+  return join(homedir(), 'Downloads', 'B站音乐')
+}
+
+const MEDIA_ROOT = chooseMediaRoot()
+const CACHE_DIR = join(MEDIA_ROOT, 'cache')
+const DOWNLOAD_DIR = join(MEDIA_ROOT, 'downloads')
+const CACHE_TTL = 24 * 60 * 60 * 1000
+const CACHE_CLEAN_INTERVAL = 30 * 60 * 1000
 
 const WBI_MIXIN = [
   46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49,
@@ -623,6 +646,364 @@ async function videoLyrics(state, bvid, cid) {
   return value
 }
 
+async function ensureMediaDirs() {
+  await mkdir(CACHE_DIR, { recursive: true })
+  await mkdir(DOWNLOAD_DIR, { recursive: true })
+}
+
+function safeTitle(value, bvid) {
+  const cleaned = String(value ?? '')
+    .replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/[. ]+$/g, '')
+    .slice(0, 72)
+  return cleaned === '' ? bvid : cleaned
+}
+
+function downloadNameFor(title, bvid) {
+  return `${safeTitle(title, bvid)} [${bvid}].m4a`
+}
+
+function downloadPathFor(title, bvid) {
+  return join(DOWNLOAD_DIR, downloadNameFor(title, bvid))
+}
+
+function parseDownloadName(name) {
+  const match = /^(.*) \[(BV[0-9A-Za-z]{8,})\]\.m4a$/.exec(name)
+  if (match === null) return null
+  return { title: match[1], bvid: match[2] }
+}
+
+async function fileInfo(file) {
+  try {
+    const info = await stat(file)
+    return info.isFile() ? info : null
+  } catch {
+    return null
+  }
+}
+
+async function findDownload(bvid) {
+  let entries = []
+  try {
+    entries = await readdir(DOWNLOAD_DIR, { withFileTypes: true })
+  } catch {
+    return null
+  }
+  for (const entry of entries) {
+    if (!entry.isFile()) continue
+    const parsed = parseDownloadName(entry.name)
+    if (parsed === null || parsed.bvid.toUpperCase() !== bvid.toUpperCase()) continue
+    const file = join(DOWNLOAD_DIR, entry.name)
+    const info = await fileInfo(file)
+    if (info === null) continue
+    return { bvid: parsed.bvid, title: parsed.title, file, bytes: info.size, at: Math.round(info.mtimeMs) }
+  }
+  return null
+}
+
+async function cacheInfo(bvid) {
+  const file = join(CACHE_DIR, `${bvid}.m4a`)
+  const info = await fileInfo(file)
+  if (info === null) return null
+  if (Date.now() - info.mtimeMs > CACHE_TTL) {
+    await unlink(file).catch(() => {})
+    return null
+  }
+  return { file, bytes: info.size, mtime: info.mtimeMs }
+}
+
+async function touchMediaFile(file) {
+  const now = new Date()
+  await utimes(file, now, now).catch(() => {})
+}
+
+async function cleanupCache() {
+  let entries = []
+  try {
+    entries = await readdir(CACHE_DIR, { withFileTypes: true })
+  } catch {
+    return { removed: 0, bytes: 0 }
+  }
+  const now = Date.now()
+  let removed = 0
+  let bytes = 0
+  for (const entry of entries) {
+    if (!entry.isFile()) continue
+    const file = join(CACHE_DIR, entry.name)
+    const info = await fileInfo(file)
+    if (info === null) continue
+    const isPartial = entry.name.endsWith('.part')
+    const age = now - info.mtimeMs
+    if (age > (isPartial ? 60 * 60 * 1000 : CACHE_TTL)) {
+      await unlink(file).catch(() => {})
+      removed += 1
+      bytes += info.size
+    }
+  }
+  return { removed, bytes }
+}
+
+async function mediaStatus() {
+  let downloadFiles = []
+  let cacheFiles = []
+  try {
+    downloadFiles = await readdir(DOWNLOAD_DIR, { withFileTypes: true })
+  } catch {
+    // Directory is created lazily.
+  }
+  try {
+    cacheFiles = await readdir(CACHE_DIR, { withFileTypes: true })
+  } catch {
+    // Directory is created lazily.
+  }
+  const downloads = []
+  for (const entry of downloadFiles) {
+    if (!entry.isFile()) continue
+    const parsed = parseDownloadName(entry.name)
+    if (parsed === null) continue
+    const info = await fileInfo(join(DOWNLOAD_DIR, entry.name))
+    if (info === null) continue
+    downloads.push({
+      bvid: parsed.bvid, title: parsed.title, file: join(DOWNLOAD_DIR, entry.name),
+      bytes: info.size, at: Math.round(info.mtimeMs),
+    })
+  }
+  downloads.sort((a, b) => b.at - a.at)
+  let cacheCount = 0
+  let cacheBytes = 0
+  for (const entry of cacheFiles) {
+    if (!entry.isFile() || !entry.name.endsWith('.m4a')) continue
+    const info = await fileInfo(join(CACHE_DIR, entry.name))
+    if (info === null) continue
+    if (Date.now() - info.mtimeMs > CACHE_TTL) {
+      await unlink(join(CACHE_DIR, entry.name)).catch(() => {})
+      continue
+    }
+    cacheCount += 1
+    cacheBytes += info.size
+  }
+  return {
+    root: MEDIA_ROOT,
+    cachePath: CACHE_DIR,
+    downloadPath: DOWNLOAD_DIR,
+    cacheTtlMs: CACHE_TTL,
+    downloads,
+    cache: { count: cacheCount, bytes: cacheBytes },
+  }
+}
+
+async function clearCacheFiles() {
+  let entries = []
+  try {
+    entries = await readdir(CACHE_DIR, { withFileTypes: true })
+  } catch {
+    return { removed: 0, bytes: 0 }
+  }
+  let removed = 0
+  let bytes = 0
+  for (const entry of entries) {
+    if (!entry.isFile()) continue
+    const file = join(CACHE_DIR, entry.name)
+    const info = await fileInfo(file)
+    if (info === null) continue
+    await unlink(file).catch(() => {})
+    removed += 1
+    bytes += info.size
+  }
+  return { removed, bytes }
+}
+
+function openMediaFolder() {
+  const target = DOWNLOAD_DIR
+  let command
+  let args
+  if (process.platform === 'win32') {
+    command = 'explorer.exe'
+    args = [target]
+  } else if (process.platform === 'darwin') {
+    command = 'open'
+    args = [target]
+  } else {
+    command = 'xdg-open'
+    args = [target]
+  }
+  const child = spawn(command, args, { detached: true, stdio: 'ignore' })
+  child.on('error', () => {})
+  child.unref()
+}
+
+async function serveLocalFile(req, res, file) {
+  const info = await fileInfo(file)
+  if (info === null) throw new ApiError('本地文件不存在', 404)
+  const total = info.size
+  res.setHeader('accept-ranges', 'bytes')
+  res.setHeader('cache-control', 'no-store')
+  res.setHeader('content-type', 'audio/mp4')
+  const range = req.headers.range
+  if (range !== undefined) {
+    const match = /^bytes=(\d*)-(\d*)$/.exec(String(range).trim())
+    let start
+    let end
+    if (match === null) {
+      res.statusCode = 416
+      res.setHeader('content-range', `bytes */${total}`)
+      res.end()
+      return
+    }
+    if (match[1] === '') {
+      const suffix = Number(match[2])
+      if (!Number.isFinite(suffix) || suffix <= 0) {
+        res.statusCode = 416
+        res.setHeader('content-range', `bytes */${total}`)
+        res.end()
+        return
+      }
+      start = Math.max(0, total - suffix)
+      end = total - 1
+    } else {
+      start = Number(match[1])
+      end = match[2] === '' ? total - 1 : Number(match[2])
+      if (end >= total) end = total - 1
+    }
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start > end || start >= total) {
+      res.statusCode = 416
+      res.setHeader('content-range', `bytes */${total}`)
+      res.end()
+      return
+    }
+    res.statusCode = 206
+    res.setHeader('content-range', `bytes ${start}-${end}/${total}`)
+    res.setHeader('content-length', String(end - start + 1))
+    if (req.method === 'HEAD') {
+      res.end()
+      return
+    }
+    const stream = createReadStream(file, { start, end })
+    stream.on('error', () => { res.destroy() })
+    stream.pipe(res)
+  } else {
+    res.statusCode = 200
+    res.setHeader('content-length', String(total))
+    if (req.method === 'HEAD') {
+      res.end()
+      return
+    }
+    const stream = createReadStream(file)
+    stream.on('error', () => { res.destroy() })
+    stream.pipe(res)
+  }
+  await touchMediaFile(file)
+}
+
+async function downloadAudio(state, bvid, cid, title) {
+  await ensureMediaDirs()
+  const existing = await findDownload(bvid)
+  if (existing !== null) return existing
+  const final = downloadPathFor(title, bvid)
+  const temp = join(DOWNLOAD_DIR, `.${bvid}.${process.pid}.${randomUUID().slice(0, 6)}.part`)
+  try {
+    const cached = await cacheInfo(bvid)
+    if (cached !== null) {
+      await copyFile(cached.file, temp)
+    } else {
+      const audioUrl = await resolveAudioUrl(state, bvid, cid)
+      const upstream = await fetch(audioUrl, { headers: baseHeaders(null), redirect: 'follow' })
+      if (!upstream.ok) {
+        throw new ApiError(`音频 CDN 返回 ${upstream.status}`, 502)
+      }
+      if (upstream.body === null) throw new ApiError('音频 CDN 没有返回内容', 502)
+      await pipeline(Readable.fromWeb(upstream.body), createWriteStream(temp))
+    }
+    await rename(temp, final).catch(async (error) => {
+      // Windows 不允许 rename 覆盖已有文件；只有同名下载时才走到这里。
+      if (error?.code === 'EEXIST' || error?.code === 'EPERM') {
+        await rm(final, { force: true })
+        await rename(temp, final)
+        return
+      }
+      throw error
+    })
+    const info = await stat(final)
+    return { bvid, title: safeTitle(title, bvid), file: final, bytes: info.size, at: Math.round(info.mtimeMs) }
+  } finally {
+    await unlink(temp).catch(() => {})
+  }
+}
+
+async function streamAudioCached(state, req, res, url, bvid) {
+  const controller = new AbortController()
+  res.on('close', () => { controller.abort() })
+  let upstream
+  try {
+    upstream = await fetch(url, { headers: baseHeaders(null), redirect: 'follow', signal: controller.signal })
+  } catch (error) {
+    if (error.name === 'AbortError') return
+    sendJson(res, 502, { error: `音频 CDN 连接失败：${error.message}` })
+    return
+  }
+  if (!upstream.ok && upstream.status !== 206) {
+    const text = await upstream.text().catch(() => '')
+    sendJson(res, 502, { error: `音频 CDN 返回 ${upstream.status}${text === '' ? '' : `：${text.slice(0, 120)}`}` })
+    return
+  }
+  if (upstream.body === null) {
+    res.statusCode = 502
+    res.end()
+    return
+  }
+  res.statusCode = 200
+  const contentType = String(upstream.headers.get('content-type') ?? '')
+  res.setHeader('content-type', contentType === '' || contentType.startsWith('application/octet-stream') || contentType.startsWith('video/mp4') ? 'audio/mp4' : contentType)
+  const length = upstream.headers.get('content-length')
+  if (length !== null) res.setHeader('content-length', length)
+  res.setHeader('accept-ranges', 'bytes')
+
+  const temp = join(CACHE_DIR, `${bvid}.${process.pid}.${randomUUID().slice(0, 6)}.part`)
+  const target = join(CACHE_DIR, `${bvid}.m4a`)
+  const cache = createWriteStream(temp)
+  const pass = new PassThrough()
+  let finished = false
+  let cleaned = false
+  const cleanup = () => {
+    if (finished || cleaned) return
+    cleaned = true
+    cache.destroy()
+    unlink(temp).catch(() => {})
+    if (!res.writableEnded) res.destroy()
+  }
+  pass.on('data', (chunk) => {
+    if (!cleaned) cache.write(chunk)
+  })
+  pass.on('end', () => {
+    finished = true
+    cache.end()
+  })
+  pass.on('error', cleanup)
+  cache.on('error', cleanup)
+  cache.on('finish', async () => {
+    if (!finished) return cleanup()
+    try {
+      await rename(temp, target).catch(async (error) => {
+        if (error?.code === 'EEXIST' || error?.code === 'EPERM') {
+          await rm(target, { force: true })
+          await rename(temp, target)
+          return
+        }
+        throw error
+      })
+    } catch {
+      await unlink(temp).catch(() => {})
+    }
+  })
+  res.on('close', () => {
+    if (!res.writableEnded) cleanup()
+  })
+  Readable.fromWeb(upstream.body).pipe(pass)
+  pass.pipe(res)
+}
+
 async function streamAudio(state, req, res, url) {
   const range = req.headers.range
   const controller = new AbortController()
@@ -1050,6 +1431,37 @@ async function handleApi(ctx, state, req, res) {
       return
     }
 
+    if (req.method === 'GET' && path === '/media') {
+      sendJson(res, 200, await mediaStatus())
+      return
+    }
+
+    if (req.method === 'POST' && path === '/download') {
+      const body = await readJsonBody(req)
+      const bvid = cleanText(body.bvid, 24)
+      if (!/^BV[0-9A-Za-z]{8,}$/.test(bvid)) throw new ApiError('歌曲 bvid 不合法', 400)
+      const title = String(body.title ?? '').slice(0, 120)
+      const cidValue = Number(body.cid)
+      const cid = Number.isFinite(cidValue) && cidValue > 0 ? cidValue : await resolveCid(state, bvid)
+      const item = await downloadAudio(state, bvid, cid, title)
+      sendJson(res, 200, { ok: true, item })
+      return
+    }
+
+    if (req.method === 'POST' && path === '/media/open') {
+      await readBody(req)
+      await ensureMediaDirs()
+      openMediaFolder()
+      sendJson(res, 200, { ok: true, path: DOWNLOAD_DIR })
+      return
+    }
+
+    if (req.method === 'POST' && path === '/cache/clear') {
+      await readBody(req)
+      sendJson(res, 200, { ok: true, ...(await clearCacheFiles()) })
+      return
+    }
+
     throw new ApiError('未知接口', 404)
   } catch (error) {
     if (res.headersSent) {
@@ -1068,13 +1480,22 @@ async function handleStream(state, req, res) {
     if (!/^BV[0-9A-Za-z]{8,}$/.test(bvid)) throw new ApiError('缺少有效的 bvid', 400)
     const cidParam = Number(url.searchParams.get('cid'))
     const cid = Number.isFinite(cidParam) && cidParam > 0 ? cidParam : await resolveCid(state, bvid)
-    let audioUrl
-    try {
-      audioUrl = await resolveAudioUrl(state, bvid, cid)
-    } catch (error) {
-      throw error
+    const downloaded = await findDownload(bvid)
+    if (downloaded !== null) {
+      await serveLocalFile(req, res, downloaded.file)
+      return
     }
-    await streamAudio(state, req, res, audioUrl)
+    const cached = await cacheInfo(bvid)
+    if (cached !== null) {
+      await serveLocalFile(req, res, cached.file)
+      return
+    }
+    const audioUrl = await resolveAudioUrl(state, bvid, cid)
+    if (req.method === 'GET' && req.headers.range === undefined) {
+      await streamAudioCached(state, req, res, audioUrl, bvid)
+    } else {
+      await streamAudio(state, req, res, audioUrl)
+    }
   } catch (error) {
     if (res.headersSent) {
       res.destroy()
@@ -1109,4 +1530,18 @@ export function apply(ctx) {
       await handleStream(state, req, res)
     },
   }), 'bili-music: audio stream')
+
+  ctx.effect(() => {
+    let alive = true
+    const run = () => {
+      if (alive) cleanupCache().catch(() => {})
+    }
+    ensureMediaDirs().then(run).catch(() => {})
+    const timer = setInterval(run, CACHE_CLEAN_INTERVAL)
+    timer.unref?.()
+    return () => {
+      alive = false
+      clearInterval(timer)
+    }
+  }, 'bili-music: media cache')
 }
