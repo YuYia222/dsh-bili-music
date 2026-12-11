@@ -14,7 +14,7 @@ window.__ModuleLoader__.load({
     const ID = '@local/dsh-bili-music'
     const KIND = 'bili-music'
     const API = '/bili-music/api'
-    const CLIENT_VERSION = '1.1.0'
+    const CLIENT_VERSION = '1.1.1'
     // In the desktop shell the page is a custom-protocol origin. Its forwarding
     // layer drops Content-Length, so a media element cannot seek: setting
     // currentTime snaps back to 0. Fetching the same track through the page's
@@ -1249,6 +1249,9 @@ window.__ModuleLoader__.load({
       const [library, setLibrary] = useState(EMPTY.library)
       const [media, setMedia] = useState(EMPTY.media)
       const [downloading, setDownloading] = useState(() => new Set())
+      const [tasks, setTasks] = useState([])
+      const activeTaskCount = tasks.filter((task) => task.status === 'queued' || task.status === 'running').length
+      const [downloadOpen, setDownloadOpen] = useState(false)
       const [lyrics, setLyrics] = useState(EMPTY.lyrics)
       const [mineView, setMineView] = useState(null)
       const [addTarget, setAddTarget] = useState(null)
@@ -1257,14 +1260,17 @@ window.__ModuleLoader__.load({
       const [selected, setSelected] = useState(() => new Set())
       const [batchAdd, setBatchAdd] = useState(null)
       const [batchAddName, setBatchAddName] = useState('')
+      const [batchDownloading, setBatchDownloading] = useState(false)
       const [prompt, setPrompt] = useState(null)
       const [dragging, setDragging] = useState(null)
       const [toast, setToast] = useState('')
       const [modal, setModal] = useState(null)
+      const hasActiveDownloads = tasks.some((task) => task.status === 'queued' || task.status === 'running')
       const snapshot = usePlayer()
       const track = snapshot.queue[snapshot.index] ?? null
       const alive = useRef(true)
       const lyricsCache = useRef(new Map())
+      const finishedTasks = useRef(new Set())
 
       useEffect(() => {
         alive.current = true
@@ -1337,6 +1343,24 @@ window.__ModuleLoader__.load({
         }
       }, [])
 
+      const loadDownloadTasks = useCallback(async () => {
+        try {
+          const result = await request('/download/tasks')
+          if (!alive.current) return
+          const next = Array.isArray(result.tasks) ? result.tasks : []
+          setTasks(next)
+          const active = new Set(next
+            .filter((task) => task.status === 'queued' || task.status === 'running')
+            .map((task) => task.bvid))
+          setDownloading(active)
+          const newlyDone = next.filter((task) => task.status === 'done' && !finishedTasks.current.has(task.id))
+          for (const task of newlyDone) finishedTasks.current.add(task.id)
+          if (newlyDone.length > 0) await loadMedia()
+        } catch {
+          // 下载列表只是辅助信息，拉取失败不打断播放或浏览。
+        }
+      }, [loadMedia])
+
       const downloadTrack = useCallback(async (target) => {
         if (!target?.bvid) return
         if (media.downloads.some((item) => item.bvid === target.bvid)) {
@@ -1350,25 +1374,37 @@ window.__ModuleLoader__.load({
           return next
         })
         try {
-          const result = await request('/download', {
+          const result = await request('/download/task', {
             method: 'POST',
-            body: { bvid: target.bvid, title: target.title, cid: target.cid },
+            body: { bvid: target.bvid, title: target.title, cid: target.cid, author: target.author },
           })
           if (!alive.current) return
-          showToast(`已下载：${result.item?.title ?? target.title}`)
-          await loadMedia()
+          if (result.task) {
+            setTasks((previous) => [result.task, ...previous.filter((task) => task.id !== result.task.id)])
+          }
+          setDownloadOpen(true)
+          setQueueOpen(false)
         } catch (error) {
-          if (alive.current) showToast(error.message)
-        } finally {
           if (alive.current) {
             setDownloading((previous) => {
               const next = new Set(previous)
               next.delete(target.bvid)
               return next
             })
+            showToast(error.message)
           }
         }
-      }, [media.downloads, downloading, showToast, loadMedia])
+      }, [media.downloads, downloading, showToast])
+
+      useEffect(() => {
+        loadDownloadTasks()
+      }, [loadDownloadTasks])
+
+      useEffect(() => {
+        if (!hasActiveDownloads && !downloadOpen) return undefined
+        const timer = window.setInterval(() => { loadDownloadTasks() }, 900)
+        return () => { window.clearInterval(timer) }
+      }, [hasActiveDownloads, downloadOpen, loadDownloadTasks])
 
       const openDownloads = useCallback(async () => {
         try {
@@ -1840,6 +1876,49 @@ window.__ModuleLoader__.load({
         setBatchAddName('')
       }, [])
 
+      const batchDownload = useCallback(async () => {
+        if (selectedTracks.length === 0 || batchDownloading) return
+        const existing = new Set((media.downloads ?? []).map((item) => item.bvid))
+        const pending = selectedTracks.filter((track) => !existing.has(track.bvid) && !downloading.has(track.bvid))
+        const skipped = selectedTracks.length - pending.length
+        if (pending.length === 0) {
+          showToast('选中的歌曲都已经下载过了')
+          return
+        }
+        setBatchDownloading(true)
+        const created = []
+        let failed = 0
+        try {
+          for (const target of pending) {
+            if (!alive.current) break
+            try {
+              const result = await request('/download/task', {
+                method: 'POST',
+                body: { bvid: target.bvid, title: target.title, cid: target.cid, author: target.author },
+              })
+              if (result.task) {
+                created.push(result.task)
+                setTasks((previous) => [result.task, ...previous.filter((task) => task.id !== result.task.id)])
+              }
+            } catch {
+              failed += 1
+            }
+          }
+          if (!alive.current) return
+          if (created.length > 0) {
+            setDownloadOpen(true)
+            setQueueOpen(false)
+          }
+          clearBatch()
+          const parts = [`已加入下载列表 ${created.length} 首`]
+          if (skipped > 0) parts.push(`跳过已下载 ${skipped} 首`)
+          if (failed > 0) parts.push(`${failed} 首失败`)
+          showToast(parts.join('，'))
+        } finally {
+          if (alive.current) setBatchDownloading(false)
+        }
+      }, [selectedTracks, media.downloads, downloading, batchDownloading, clearBatch, showToast])
+
       const batchFavorite = useCallback(async () => {
         if (selectedTracks.length === 0) return
         try {
@@ -2023,6 +2102,11 @@ window.__ModuleLoader__.load({
       }, [prompt, showToast])
 
       const refreshCurrent = useCallback(() => {
+        if (downloadOpen) {
+          loadMedia()
+          loadDownloadTasks()
+          return
+        }
         if (tab === 'following') {
           if (upView !== null) loadUp(upView.mid, 1, false)
           else loadFollowing(1, false)
@@ -2038,7 +2122,7 @@ window.__ModuleLoader__.load({
         } else if (tab === 'mine') {
           loadLibrary()
         }
-      }, [tab, upView, favView, discover.keyword, track, loadFollowing, loadUp, loadFolders, loadFavItems, runSearch, loadHot, loadLibrary, loadLyrics])
+      }, [tab, upView, favView, discover.keyword, track, downloadOpen, loadMedia, loadDownloadTasks, loadFollowing, loadUp, loadFolders, loadFavItems, runSearch, loadHot, loadLibrary, loadLyrics])
 
       const logout = useCallback(async () => {
         setModal(null)
@@ -2232,23 +2316,6 @@ window.__ModuleLoader__.load({
             const playlists = library.playlists
             view = h('div', { className: 'bm-section' },
               h(ErrorBanner, { message: library.error, onRetry: loadLibrary }),
-              h('div', { className: 'bm-media-card' },
-                h('div', { className: 'bm-media-title' },
-                  h(Icon, { name: 'download', size: 15 }), h('span', null, '本地缓存与下载')),
-                h('div', { className: 'bm-media-path', title: media.downloadPath || media.root || '' },
-                  media.loading ? '正在读取下载目录…' : (media.downloadPath || media.root || '下载目录')),
-                h('div', { className: 'bm-media-stats' },
-                  `${(media.downloads ?? []).length} 首已下载 · 缓存 ${media.cache?.count ?? 0} 首 / ${sizeText(media.cache?.bytes ?? 0)}`),
-                h('div', { className: 'bm-media-note' }, '缓存 1 天没再用会自动清掉；下载的文件会一直保留。'),
-                media.error ? h('div', { className: 'bm-media-note bm-media-error' }, media.error) : null,
-                h('div', { className: 'bm-media-actions' },
-                  h('button', { className: 'bm-btn small', type: 'button', onClick: openDownloads }, '打开下载文件夹'),
-                  h('button', {
-                    className: 'bm-link', type: 'button',
-                    disabled: (media.cache?.count ?? 0) === 0,
-                    onClick: clearCache,
-                  }, '清空缓存'),
-                  h('button', { className: 'bm-link', type: 'button', onClick: loadMedia }, '刷新'))),
               library.loading && favorites.length === 0 && playlists.length === 0 ? h(Skeleton, { rows: 4 }) : null,
               h('div', { className: 'bm-mine-head' },
                 h('span', null, '我收藏的'), h('span', { className: 'bm-count' }, `${favorites.length} 首`)),
@@ -2410,6 +2477,18 @@ window.__ModuleLoader__.load({
         h('div', { className: 'bm-brand' }, h(Logo, { size: 22 }), h('span', null, 'B站音乐'),
           h('span', { className: 'bm-ver', title: '客户端版本' }, `v${CLIENT_VERSION}`)),
         h('div', { className: 'bm-header-actions' },
+          h('button', {
+            className: `bm-icon-btn bm-dl-toggle${(activeTaskCount > 0 || downloadOpen) ? ' is-active' : ''}`,
+            type: 'button',
+            title: activeTaskCount > 0 ? `下载列表（${activeTaskCount} 个进行中）` : (downloadOpen ? '返回歌曲' : '下载列表'),
+            onClick: () => {
+              const next = !downloadOpen
+              setDownloadOpen(next)
+              setQueueOpen(false)
+              if (next) { setSelectMode(false); setBatchAdd(null); setBatchAddName('') }
+            },
+          }, h(Icon, { name: 'download', size: 15 }),
+          activeTaskCount > 0 ? h('span', { className: 'bm-icon-badge' }, activeTaskCount > 9 ? '9+' : String(activeTaskCount)) : null),
           batchContext !== null && !selectMode ? h('button', {
             className: 'bm-icon-btn bm-batch-toggle', type: 'button', title: '批量选择歌曲',
             onClick: toggleSelectMode,
@@ -2431,6 +2510,7 @@ window.__ModuleLoader__.load({
           onClick: () => {
             setTab(item.id)
             setQueueOpen(false)
+            setDownloadOpen(false)
             setUpView(null)
             setFavView(null)
             setMineView(null)
@@ -2466,6 +2546,63 @@ window.__ModuleLoader__.load({
           }, '清空') : null,
           h('button', { className: 'bm-icon-btn', type: 'button', title: '收起队列', onClick: () => setQueueOpen(false) }, h(Icon, { name: 'close', size: 14 })))),
       h('div', { className: 'bm-drawer-body' }, queuePanel)) : null
+
+      const downloadPage = me !== null ? h('div', { className: 'bm-section bm-download-page' },
+        h('div', { className: 'bm-detail-head' },
+          h('button', { className: 'bm-icon-btn', type: 'button', title: '返回', onClick: () => setDownloadOpen(false) }, h(Icon, { name: 'back', size: 17 })),
+          h('div', { className: 'bm-detail-name' },
+            h('div', { className: 'bm-detail-title' }, '下载列表'),
+            h('div', { className: 'bm-detail-sub' },
+              activeTaskCount > 0
+                ? `${activeTaskCount} 个进行中 · 共 ${tasks.length} 个任务`
+                : `${tasks.filter((task) => task.status === 'done').length} 首已下载 · 共 ${tasks.length} 个任务`)),
+          h('button', { className: 'bm-link', type: 'button', onClick: loadDownloadTasks }, '刷新列表')),
+        h('div', { className: 'bm-media-card bm-dl-media' },
+          h('div', { className: 'bm-media-title' },
+            h(Icon, { name: 'download', size: 15 }), h('span', null, '本地缓存与下载')),
+          h('div', { className: 'bm-media-path', title: media.downloadPath || media.root || '' },
+            media.loading ? '正在读取下载目录…' : (media.downloadPath || media.root || '下载目录')),
+          h('div', { className: 'bm-media-stats' },
+            `${(media.downloads ?? []).length} 首已下载 · 缓存 ${media.cache?.count ?? 0} 首 / ${sizeText(media.cache?.bytes ?? 0)}`),
+          h('div', { className: 'bm-media-note' }, '缓存 1 天没再用会自动清掉；下载的文件会一直保留。'),
+          media.error ? h('div', { className: 'bm-media-note bm-media-error' }, media.error) : null,
+          h('div', { className: 'bm-media-actions' },
+            h('button', { className: 'bm-btn small', type: 'button', onClick: openDownloads }, '打开下载文件夹'),
+            h('button', {
+              className: 'bm-link', type: 'button',
+              disabled: (media.cache?.count ?? 0) === 0,
+              onClick: clearCache,
+            }, '清空缓存'),
+            h('button', { className: 'bm-link', type: 'button', onClick: loadMedia }, '刷新'))),
+        h('div', { className: 'bm-mine-head' },
+          h('span', null, '下载任务'), h('span', { className: 'bm-count' }, `${tasks.length} 个`)),
+        tasks.length === 0 ? h(Empty, {
+          icon: 'download', title: '还没有下载任务',
+          note: '在歌曲行尾点下载，或批量选择后点“下载”。',
+        }) : null,
+        tasks.length > 0 ? h('div', { className: 'bm-dl-list' }, tasks.map((task) => {
+          const total = Number(task.total) || 0
+          const received = Number(task.received) || 0
+          const percent = task.status === 'done' || task.status === 'error'
+            ? 100
+            : (total > 0 ? Math.min(99, Math.max(2, Math.round((received / total) * 100))) : 2)
+          const statusText = task.status === 'queued'
+            ? '等待下载'
+            : task.status === 'running'
+              ? (total > 0 ? `${sizeText(received)} / ${sizeText(total)}` : `${sizeText(received)} 已接收`)
+              : task.status === 'done'
+                ? `已下载 · ${sizeText(total || received)}`
+                : '下载失败'
+          return h('div', { className: `bm-dl-item is-${task.status}`, key: task.id },
+            h('div', { className: 'bm-dl-top' },
+              h('div', { className: 'bm-dl-title', title: task.title }, task.title),
+              h('span', { className: 'bm-dl-pct' }, task.status === 'running' && total > 0 ? `${Math.round((received / total) * 100)}%` : '')),
+            h('div', { className: 'bm-dl-sub' }, task.author || '未知 UP 主'),
+            h('div', { className: 'bm-dl-meter', role: 'progressbar', 'aria-valuenow': percent, 'aria-valuemin': 0, 'aria-valuemax': 100 },
+              h('span', { style: { width: `${percent}%` } })),
+            h('div', { className: 'bm-dl-stat' },
+              task.status === 'error' ? h('span', { className: 'bm-dl-error', title: task.error }, `失败：${task.error || '未知错误'}`) : statusText))
+        })) : null) : null
 
       const addDialog = addTarget !== null ? h('div', {
         className: 'bm-modal-backdrop', onClick: closeAddDialog,
@@ -2516,24 +2653,32 @@ window.__ModuleLoader__.load({
           }, prompt.confirm)))) : null
 
       const batchBar = selectMode && batchContext !== null ? h('div', { className: 'bm-batch-bar' },
-        h('button', { className: 'bm-batch-all', type: 'button', onClick: allSelected ? () => setSelected(new Set()) : selectAllBatch },
-          allSelected ? '取消全选' : '全选'),
+        h('button', {
+          className: 'bm-batch-all', type: 'button', disabled: batchDownloading,
+          onClick: allSelected ? () => setSelected(new Set()) : selectAllBatch,
+        }, allSelected ? '取消全选' : '全选'),
         h('span', { className: 'bm-batch-count', 'aria-live': 'polite' },
           selectedTracks.length > 0 ? `已选 ${selectedTracks.length} 首` : '点歌曲选择'),
         h('span', { className: 'bm-batch-spacer' }),
         canFavorite ? h('button', {
-          className: 'bm-batch-btn', type: 'button', disabled: selectedTracks.length === 0,
+          className: 'bm-batch-btn', type: 'button', disabled: selectedTracks.length === 0 || batchDownloading,
           onClick: batchFavorite,
         }, h(Icon, { name: 'music', size: 13 }), '收藏') : null,
         h('button', {
-          className: 'bm-batch-btn', type: 'button', disabled: selectedTracks.length === 0,
+          className: 'bm-batch-btn', type: 'button', disabled: selectedTracks.length === 0 || batchDownloading,
           onClick: openBatchAdd,
         }, h(Icon, { name: 'plus', size: 13 }), '加入歌单'),
+        h('button', {
+          className: 'bm-batch-btn', type: 'button',
+          disabled: selectedTracks.length === 0 || batchDownloading,
+          onClick: batchDownload,
+          title: '把选中的歌曲加入下载列表',
+        }, h(Icon, { name: 'download', size: 13 }), batchDownloading ? '加入中…' : '下载'),
         canDelete ? h('button', {
-          className: 'bm-batch-btn is-danger', type: 'button', disabled: selectedTracks.length === 0,
+          className: 'bm-batch-btn is-danger', type: 'button', disabled: selectedTracks.length === 0 || batchDownloading,
           onClick: askBatchDelete,
         }, h(Icon, { name: 'close', size: 13 }), batchContext === 'mine' ? '取消收藏' : '移出') : null,
-        h('button', { className: 'bm-batch-btn is-done', type: 'button', onClick: clearBatch }, '完成')) : null
+        h('button', { className: 'bm-batch-btn is-done', type: 'button', disabled: batchDownloading, onClick: clearBatch }, '完成')) : null
 
       const batchDialog = batchAdd !== null ? h('div', {
         className: 'bm-modal-backdrop', onClick: () => setBatchAdd(null),
@@ -2587,7 +2732,7 @@ window.__ModuleLoader__.load({
             onBrowserLogin: startBrowserLogin,
             onRefresh: () => { setQrState('loading'); startQr() },
           }) : null,
-          !authLoading && me !== null ? view : null),
+          !authLoading && me !== null ? (downloadOpen ? downloadPage : view) : null),
         playerBar,
         drawer,
         toast !== '' ? h('div', { className: 'bm-toast' }, toast) : null,
@@ -2787,6 +2932,38 @@ window.__ModuleLoader__.load({
       .bm-prompt-input { width: 100%; margin-top: 10px; flex: none; }
       .bm-now { margin-top: 2px; padding: 8px; border: 1px solid var(--bm-line); border-radius: 10px; background: rgba(255,255,255,.025); }
       .bm-queue-panel .bm-now { margin-top: 4px; }
+      .bm-icon-btn.is-active { color: var(--bm-pink); background: rgba(251,114,153,.1); }
+      .bm-icon-badge { position: absolute; top: -3px; right: -3px; display: grid; place-items: center; min-width: 14px; height: 14px; padding: 0 3px; border-radius: 7px; background: var(--bm-pink); color: #fff; font-size: 8px; font-weight: 700; line-height: 1; }
+      .bm-download-page { padding-top: 2px; }
+      .bm-download-page .bm-dl-media { margin: 0 0 12px; }
+      .bm-download-page .bm-dl-list { gap: 8px; padding: 0 0 6px; }
+      .bm-download-page .bm-dl-item { padding: 12px 13px 11px; border-radius: 10px; }
+      .bm-download-page .bm-dl-title { font-size: 13px; }
+      .bm-download-page .bm-dl-sub { font-size: 10.5px; }
+      .bm-download-page .bm-dl-stat { font-size: 10.5px; }
+      .bm-download-page .bm-dl-meter { height: 5px; margin-top: 8px; }
+      .bm-dl-drawer { width: min(382px, 94%); }
+      .bm-dl-body { display: flex; flex-direction: column; }
+      .bm-dl-list { display: flex; flex-direction: column; gap: 7px; padding: 8px 1px 4px; }
+      .bm-dl-item { padding: 9px 10px 8px; border: 1px solid var(--bm-line); border-radius: 9px; background: rgba(255,255,255,.025); }
+      .bm-dl-item.is-running { border-color: rgba(251,114,153,.3); background: rgba(251,114,153,.045); }
+      .bm-dl-item.is-done { border-color: rgba(110,231,168,.2); }
+      .bm-dl-item.is-error { border-color: rgba(255,93,108,.28); background: rgba(255,93,108,.045); }
+      .bm-dl-top { display: flex; align-items: flex-start; gap: 8px; }
+      .bm-dl-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #e0e2e9; font-size: 11.5px; font-weight: 600; line-height: 1.45; }
+      .bm-dl-pct { flex: 0 0 auto; color: var(--bm-pink); font-size: 9.5px; font-variant-numeric: tabular-nums; }
+      .bm-dl-sub { margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #7d8290; font-size: 9.5px; }
+      .bm-dl-meter { height: 4px; margin-top: 7px; overflow: hidden; border-radius: 4px; background: rgba(255,255,255,.08); }
+      .bm-dl-meter > span { display: block; height: 100%; border-radius: 4px; background: var(--bm-pink); transition: width .3s ease; }
+      .bm-dl-item.is-done .bm-dl-meter > span { background: #6ee7a8; }
+      .bm-dl-item.is-error .bm-dl-meter > span { background: #ff5d6c; }
+      .bm-dl-stat { margin-top: 5px; color: #8b909e; font-size: 9.5px; font-variant-numeric: tabular-nums; }
+      .bm-dl-item.is-running .bm-dl-stat { color: #ffb3c8; }
+      .bm-dl-item.is-done .bm-dl-stat { color: #8fe0b9; }
+      .bm-dl-error { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #ff9fa8; }
+      .bm-dl-empty { display: flex; flex-direction: column; align-items: center; gap: 7px; padding: 42px 14px 24px; text-align: center; }
+      .bm-dl-foot { display: flex; align-items: center; gap: 10px; margin-top: auto; padding: 8px 2px 2px; border-top: 1px solid var(--bm-line); }
+      .bm-dl-foot .bm-count { margin-left: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
       .bm-drawer {
         position: absolute; top: 96px; right: 0; bottom: 82px; width: min(342px, 90%);
         z-index: 60; display: flex; flex-direction: column; padding: 10px 10px 6px;

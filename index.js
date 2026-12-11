@@ -13,7 +13,7 @@ import { createRequire } from 'node:module'
 import { chmod, copyFile, mkdir, readFile, readdir, rename, rm, stat, unlink, utimes, writeFile, appendFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { Readable, PassThrough } from 'node:stream'
+import { Readable, PassThrough, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 
 const require = createRequire(import.meta.url)
@@ -140,6 +140,9 @@ function createState(ctx) {
     restored: null,
     library: null,
     librarySaving: Promise.resolve(),
+    downloadTasks: new Map(),
+    downloadQueue: [],
+    downloadRunning: false,
   }
 }
 
@@ -897,16 +900,116 @@ async function serveLocalFile(req, res, file) {
   await touchMediaFile(file)
 }
 
-async function downloadAudio(state, bvid, cid, title) {
+function serializeDownloadTask(task) {
+  return {
+    id: task.id,
+    bvid: task.bvid,
+    title: task.title,
+    author: task.author,
+    status: task.status,
+    received: task.received,
+    total: task.total,
+    error: task.error,
+    startedAt: task.startedAt,
+    finishedAt: task.finishedAt,
+  }
+}
+
+function pruneDownloadTasks(state) {
+  const tasks = [...state.downloadTasks.values()]
+  const finished = tasks
+    .filter((task) => task.status === 'done' || task.status === 'error')
+    .sort((left, right) => right.finishedAt - left.finishedAt)
+  for (const task of finished.slice(30)) state.downloadTasks.delete(task.id)
+}
+
+function createDownloadTask(state, data) {
+  const running = [...state.downloadTasks.values()].find((task) => task.bvid === data.bvid && (task.status === 'queued' || task.status === 'running'))
+  if (running !== undefined) return running
+  const task = {
+    id: randomUUID(),
+    bvid: data.bvid,
+    cid: data.cid,
+    title: safeTitle(data.title, data.bvid),
+    author: String(data.author ?? '').slice(0, 80),
+    status: 'queued',
+    received: 0,
+    total: 0,
+    error: '',
+    startedAt: Date.now(),
+    finishedAt: 0,
+  }
+  state.downloadTasks.set(task.id, task)
+  pruneDownloadTasks(state)
+  return task
+}
+
+async function pumpDownloadQueue(state) {
+  if (state.downloadRunning) return
+  state.downloadRunning = true
+  try {
+    while (state.downloadQueue.length > 0) {
+      const task = state.downloadQueue.shift()
+      if (task === undefined || task.status !== 'queued') continue
+      task.status = 'running'
+      task.startedAt = Date.now()
+      try {
+        const item = await downloadAudio(state, task.bvid, task.cid, task.title, task)
+        task.status = 'done'
+        task.received = item.bytes
+        task.total = item.bytes
+        task.finishedAt = Date.now()
+      } catch (error) {
+        task.status = 'error'
+        task.error = error instanceof Error ? error.message : String(error)
+        task.finishedAt = Date.now()
+      }
+    }
+  } finally {
+    state.downloadRunning = false
+    if (state.downloadQueue.length > 0) pumpDownloadQueue(state).catch(() => {})
+  }
+}
+
+function enqueueDownload(state, data) {
+  const task = createDownloadTask(state, data)
+  if (task.status === 'queued' && !state.downloadQueue.includes(task)) {
+    state.downloadQueue.push(task)
+    pumpDownloadQueue(state).catch(() => {})
+  }
+  return task
+}
+
+async function waitForDownloadTask(state, task) {
+  while (task.status === 'queued' || task.status === 'running') {
+    await new Promise((resolve) => setTimeout(resolve, 120))
+  }
+  if (task.status === 'error') throw new ApiError(task.error || '下载失败', 502)
+  const existing = await findDownload(task.bvid)
+  return existing ?? { bvid: task.bvid, title: task.title, bytes: task.received, at: Date.now() }
+}
+
+async function downloadAudio(state, bvid, cid, title, task = null) {
   await ensureMediaDirs()
   const existing = await findDownload(bvid)
-  if (existing !== null) return existing
+  if (existing !== null) {
+    if (task !== null) {
+      task.received = existing.bytes
+      task.total = existing.bytes
+    }
+    return existing
+  }
   const final = downloadPathFor(title, bvid)
   const temp = join(DOWNLOAD_DIR, `.${bvid}.${process.pid}.${randomUUID().slice(0, 6)}.part`)
   try {
     const cached = await cacheInfo(bvid)
     if (cached !== null) {
+      if (task !== null) {
+        task.total = cached.bytes
+        task.received = 0
+      }
       await copyFile(cached.file, temp)
+      if (task !== null) task.received = cached.bytes
     } else {
       const audioUrl = await resolveAudioUrl(state, bvid, cid)
       const upstream = await fetch(audioUrl, { headers: baseHeaders(null), redirect: 'follow' })
@@ -914,7 +1017,21 @@ async function downloadAudio(state, bvid, cid, title) {
         throw new ApiError(`音频 CDN 返回 ${upstream.status}`, 502)
       }
       if (upstream.body === null) throw new ApiError('音频 CDN 没有返回内容', 502)
-      await pipeline(Readable.fromWeb(upstream.body), createWriteStream(temp))
+      const length = Number(upstream.headers.get('content-length'))
+      if (task !== null) {
+        task.total = Number.isFinite(length) && length > 0 ? length : 0
+        task.received = 0
+      }
+      let received = 0
+      const meter = new Transform({
+        transform(chunk, _encoding, callback) {
+          received += chunk.length
+          if (task !== null) task.received = received
+          callback(null, chunk)
+        },
+      })
+      await pipeline(Readable.fromWeb(upstream.body), meter, createWriteStream(temp))
+      if (task !== null) task.received = received
     }
     await rename(temp, final).catch(async (error) => {
       // Windows 不允许 rename 覆盖已有文件；只有同名下载时才走到这里。
@@ -1443,8 +1560,30 @@ async function handleApi(ctx, state, req, res) {
       const title = String(body.title ?? '').slice(0, 120)
       const cidValue = Number(body.cid)
       const cid = Number.isFinite(cidValue) && cidValue > 0 ? cidValue : await resolveCid(state, bvid)
-      const item = await downloadAudio(state, bvid, cid, title)
+      const task = enqueueDownload(state, { bvid, cid, title, author: body.author })
+      const item = await waitForDownloadTask(state, task)
       sendJson(res, 200, { ok: true, item })
+      return
+    }
+
+    if (req.method === 'POST' && path === '/download/task') {
+      const body = await readJsonBody(req)
+      const bvid = cleanText(body.bvid, 24)
+      if (!/^BV[0-9A-Za-z]{8,}$/.test(bvid)) throw new ApiError('歌曲 bvid 不合法', 400)
+      const title = String(body.title ?? '').slice(0, 120)
+      const cidValue = Number(body.cid)
+      const cid = Number.isFinite(cidValue) && cidValue > 0 ? cidValue : await resolveCid(state, bvid)
+      const task = enqueueDownload(state, { bvid, cid, title, author: body.author })
+      sendJson(res, 202, { ok: true, task: serializeDownloadTask(task) })
+      return
+    }
+
+    if (req.method === 'GET' && path === '/download/tasks') {
+      pruneDownloadTasks(state)
+      const tasks = [...state.downloadTasks.values()]
+        .sort((left, right) => right.startedAt - left.startedAt)
+        .map(serializeDownloadTask)
+      sendJson(res, 200, { tasks })
       return
     }
 
