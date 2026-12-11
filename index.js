@@ -8,7 +8,7 @@
  */
 import { createHash, randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
-import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, readFile, rename, writeFile, appendFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
@@ -28,6 +28,7 @@ const CREDENTIAL_KEY = 'dsh-bili-music/session'
 const DATA_DIR = join(homedir(), '.dsh-bili-music')
 const SESSION_FILE = join(DATA_DIR, 'session.json')
 const LIBRARY_FILE = join(DATA_DIR, 'library.json')
+const TRACE_FILE = join(DATA_DIR, 'trace.log')
 
 const WBI_MIXIN = [
   46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49,
@@ -723,6 +724,29 @@ async function readJsonBody(req) {
   }
 }
 
+// 仅用于排查“拖动进度条后从头重播”这类媒体时序问题：客户端把关键事件
+// 追加到本机 ~/.dsh-bili-music/trace.log，不包含任何凭据。
+async function handleTrace(req, res) {
+  if (req.method === 'GET') {
+    let text = ''
+    try {
+      text = await readFile(TRACE_FILE, 'utf8')
+    } catch {
+      text = ''
+    }
+    sendJson(res, 200, { lines: text.split('\n').filter((line) => line !== '').slice(-250) })
+    return
+  }
+  if (req.method !== 'POST') {
+    sendJson(res, 405, { error: 'method not allowed' })
+    return
+  }
+  const body = await readJsonBody(req)
+  await mkdir(DATA_DIR, { recursive: true })
+  await appendFile(TRACE_FILE, `${JSON.stringify({ at: new Date().toISOString(), ...body })}\n`, 'utf8')
+  sendJson(res, 200, { ok: true })
+}
+
 let browserLoginTask = null
 let browserLoginError = ''
 
@@ -775,6 +799,11 @@ async function handleApi(ctx, state, req, res) {
   const page = Math.max(1, Number(url.searchParams.get('page') ?? '1') || 1)
 
   try {
+    if (path === '/trace') {
+      await handleTrace(req, res)
+      return
+    }
+
     if (req.method === 'GET' && path === '/me') {
       const me = await getMe(state)
       const expiresAt = sessionExpiry(state.session)

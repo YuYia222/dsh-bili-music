@@ -14,7 +14,7 @@ window.__ModuleLoader__.load({
     const ID = '@local/dsh-bili-music'
     const KIND = 'bili-music'
     const API = '/bili-music/api'
-    const CLIENT_VERSION = '1.0.7'
+    const CLIENT_VERSION = '1.0.8'
 
     // Versions before 1.0.1 created a detached `new Audio()` with no id, so a
     // hot-reloaded client cannot find and stop it. If we are being evaluated
@@ -182,8 +182,53 @@ window.__ModuleLoader__.load({
       seekNearEndAt: 0,
       error: '',
       failures: 0,
+      traces: 0,
       listeners: new Set(),
       snapshot: null,
+
+      // 诊断用：把“拖动后重播”相关的媒体时序写到 Host 的 trace.log。
+      // 只记录播放器状态和调用栈，不含任何登录凭据。
+      trace(event, data = {}) {
+        if (this.traces >= 240) return
+        this.traces += 1
+        let stack = ''
+        try {
+          stack = String(new Error().stack || '').split('\n').slice(2, 6).join(' | ').slice(0, 700)
+        } catch { /* ignore */ }
+        const audio = this.audio
+        const payload = {
+          event,
+          stack,
+          mode: this.mode,
+          index: this.index,
+          queueLength: this.queue.length,
+          pTime: this.time,
+          pDuration: this.duration,
+          seeking: this.seeking,
+          seekTarget: this.seekTarget,
+          lastSeekTarget: this.lastSeekTarget,
+          lastSeekAt: this.lastSeekAt,
+          seekNearEndAt: this.seekNearEndAt,
+          audio: audio === null ? null : {
+            time: audio.currentTime,
+            duration: audio.duration,
+            readyState: audio.readyState,
+            networkState: audio.networkState,
+            paused: audio.paused,
+            ended: audio.ended,
+            src: audio.currentSrc || audio.src,
+          },
+          ...data,
+        }
+        try {
+          fetch(`${API}/trace`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(payload),
+            keepalive: true,
+          }).catch(() => {})
+        } catch { /* diagnostics must never break playback */ }
+      },
 
       emit() {
         this.snapshot = {
@@ -220,11 +265,15 @@ window.__ModuleLoader__.load({
           if (this.seeking) return
           const now = Date.now()
           const time = audio.currentTime || 0
+          if (!this.seeking && this.time > 5 && time < 1) {
+            this.trace('timeupdate-reset', { previousTime: this.time, time })
+          }
           // 有些媒体栈在 seek 完成后还会补发一条 currentTime=0 的旧事件。
           // 播放中且刚 seek 过时，把这种“假归零”拉回目标位置，而不是让
           // 进度条真的回到 0。
           if (!audio.paused && this.lastSeekTarget !== null && this.lastSeekTarget > 3
             && now - this.lastSeekAt < 5000 && time < 1) {
+            this.trace('stale-zero-timeupdate', { time, lastSeekTarget: this.lastSeekTarget })
             this.time = this.lastSeekTarget
             this.emit()
             try { audio.currentTime = this.lastSeekTarget } catch { /* not fatal */ }
@@ -250,6 +299,9 @@ window.__ModuleLoader__.load({
         })
         audio.addEventListener('durationchange', () => {
           this.duration = Number.isFinite(audio.duration) ? audio.duration : 0
+          if (audio.duration === 0 || Date.now() - this.lastSeekAt < 10000) {
+            this.trace('durationchange', { audioDuration: audio.duration, pendingSeek: this.pendingSeek, pendingSeekRatio: this.pendingSeekRatio })
+          }
           this.emit()
           // 用户在音频还没拿到时长时拖了进度条：先记住目标，等时长到了
           // 再真正 seek，避免看起来“拖完又跳回 0”。
@@ -272,11 +324,18 @@ window.__ModuleLoader__.load({
         })
         audio.addEventListener('waiting', () => {
           this.buffering = true
+          if (this.time < 2 || Date.now() - this.lastSeekAt < 10000) this.trace('waiting')
           this.emit()
         })
         audio.addEventListener('stalled', () => {
           this.buffering = true
           this.emit()
+        })
+        audio.addEventListener('seeking', () => {
+          this.trace('event-seeking', { audioTime: audio.currentTime })
+        })
+        audio.addEventListener('seeked', () => {
+          this.trace('event-seeked', { audioTime: audio.currentTime })
         })
         audio.addEventListener('canplay', () => {
           if (this.buffering) {
@@ -290,6 +349,7 @@ window.__ModuleLoader__.load({
           this.emit()
         })
         audio.addEventListener('ended', () => {
+          this.trace('ended', { sinceSeekMs: this.lastSeekAt === 0 ? null : Date.now() - this.lastSeekAt })
           this.playing = false
           this.buffering = false
           // seek 刚完成时浏览器/媒体栈可能立刻补一个 ended（尤其目标落点
@@ -311,6 +371,7 @@ window.__ModuleLoader__.load({
           this.next(true)
         })
         audio.addEventListener('error', () => {
+          this.trace('audio-error', { code: audio.error?.code ?? null, message: audio.error?.message ?? '' })
           this.playing = false
           this.buffering = false
           this.error = audio.error?.code === 4 ? '这个视频没有可播放的音频' : '音频加载失败，点播放重试'
@@ -351,6 +412,7 @@ window.__ModuleLoader__.load({
           this.emit()
           return
         }
+        this.trace('load', { bvid: track.bvid, autoplay })
         this.error = ''
         this.seekToken += 1
         this.seeking = false
@@ -447,6 +509,7 @@ window.__ModuleLoader__.load({
       },
 
       next(auto = false) {
+        this.trace('next-called', { auto })
         if (this.queue.length === 0) return
         if (auto && this.mode === 'one') {
           this.load()
@@ -462,6 +525,7 @@ window.__ModuleLoader__.load({
       },
 
       prev() {
+        this.trace('prev-called')
         if (this.ensure().currentTime > 3) {
           this.seek(0)
           return
@@ -500,6 +564,7 @@ window.__ModuleLoader__.load({
       seek(seconds) {
         const audio = this.ensure()
         if (!Number.isFinite(seconds)) return
+        this.trace('seek-request', { seconds, audioTime: audio.currentTime, audioDuration: audio.duration })
         const nativeDuration = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : 0
         const knownDuration = nativeDuration || (Number.isFinite(this.duration) && this.duration > 0 ? this.duration : 0)
         if (knownDuration <= 0) {
@@ -548,6 +613,7 @@ window.__ModuleLoader__.load({
         try {
           audio.addEventListener('seeked', clear, { once: true })
           audio.currentTime = target
+          this.trace('seek-applied', { target, applied: audio.currentTime, audioDuration: audio.duration })
           // 某些视频的接口时长和音频真实时长有几秒误差：目标值没有贴到
           // 接口时长的末尾，但落到媒体元素的真实末尾，同样会立刻 ended。
           // 设置后按真实 currentTime 再判一次，补上“末尾”保护。
