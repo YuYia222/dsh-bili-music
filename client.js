@@ -14,7 +14,7 @@ window.__ModuleLoader__.load({
     const ID = '@local/dsh-bili-music'
     const KIND = 'bili-music'
     const API = '/bili-music/api'
-    const CLIENT_VERSION = '1.0.4'
+    const CLIENT_VERSION = '1.0.5'
 
     // Versions before 1.0.1 created a detached `new Audio()` with no id, so a
     // hot-reloaded client cannot find and stop it. If we are being evaluated
@@ -175,6 +175,9 @@ window.__ModuleLoader__.load({
       seekTarget: null,
       seekAt: 0,
       seekRetries: 0,
+      pendingSeek: null,
+      pendingSeekRatio: null,
+      seekNearEndAt: 0,
       error: '',
       failures: 0,
       listeners: new Set(),
@@ -236,6 +239,17 @@ window.__ModuleLoader__.load({
         audio.addEventListener('durationchange', () => {
           this.duration = Number.isFinite(audio.duration) ? audio.duration : 0
           this.emit()
+          // 用户在音频还没拿到时长时拖了进度条：先记住目标，等时长到了
+          // 再真正 seek，避免看起来“拖完又跳回 0”。
+          if (this.pendingSeek !== null && audio.duration > 0) {
+            const target = this.pendingSeek
+            this.pendingSeek = null
+            this.seek(target)
+          } else if (this.pendingSeekRatio !== null && audio.duration > 0) {
+            const ratio = this.pendingSeekRatio
+            this.pendingSeekRatio = null
+            this.seek(audio.duration * ratio)
+          }
         })
         audio.addEventListener('playing', () => {
           this.playing = true
@@ -266,6 +280,14 @@ window.__ModuleLoader__.load({
         audio.addEventListener('ended', () => {
           this.playing = false
           this.buffering = false
+          // 用户把进度条拖到最右端时，浏览器会立刻触发 ended。此时不要再
+          // 自动切歌/循环，否则进度条会从 100% 瞬间回到 0，看起来像“归零”。
+          if (this.seekNearEndAt !== 0 && Date.now() - this.seekNearEndAt < 6000) {
+            this.seekNearEndAt = 0
+            this.time = Number.isFinite(audio.duration) ? audio.duration : this.time
+            this.emit()
+            return
+          }
           this.next(true)
         })
         audio.addEventListener('error', () => {
@@ -298,6 +320,9 @@ window.__ModuleLoader__.load({
           this.seeking = false
           this.seekTarget = null
           this.seekRetries = 0
+          this.pendingSeek = null
+          this.pendingSeekRatio = null
+          this.seekNearEndAt = 0
           this.time = 0
           this.duration = 0
           this.playing = false
@@ -309,6 +334,9 @@ window.__ModuleLoader__.load({
         this.seeking = false
         this.seekTarget = null
         this.seekRetries = 0
+        this.pendingSeek = null
+        this.pendingSeekRatio = null
+        this.seekNearEndAt = 0
         this.time = 0
         this.duration = 0
         this.buffering = false
@@ -448,10 +476,28 @@ window.__ModuleLoader__.load({
       seek(seconds) {
         const audio = this.ensure()
         if (!Number.isFinite(seconds)) return
-        // 时长还没加载出来时拖动没有意义，而且设 currentTime 会被媒体元素
-        // 当成“从头开始”。等 metadata 到了再允许 seek。
-        if (!Number.isFinite(audio.duration) || audio.duration <= 0) return
-        const target = Math.max(0, Math.min(seconds, audio.duration))
+        const nativeDuration = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : 0
+        const knownDuration = nativeDuration || (Number.isFinite(this.duration) && this.duration > 0 ? this.duration : 0)
+        if (knownDuration <= 0) {
+          // 连歌曲时长都不知道：先记住位置，等 metadata 到了再跳。
+          this.pendingSeek = Math.max(0, seconds)
+          this.pendingSeekRatio = null
+          this.time = this.pendingSeek
+          this.emit()
+          return
+        }
+        // 不要贴到真正的 duration：拖到最右端时 currentTime = duration 会
+        // 立刻触发 ended，自动切歌/循环，看起来就像“拖动后归零”。
+        const target = Math.max(0, Math.min(seconds, Math.max(0, knownDuration - 0.35)))
+        const nearEnd = target >= knownDuration - 2
+        if (nativeDuration <= 0) {
+          // 时长是接口给的，音频还没 metadata：先显示目标位置，等能 seek 了再补。
+          this.pendingSeek = target
+          this.seekNearEndAt = nearEnd ? Date.now() : 0
+          this.time = target
+          this.emit()
+          return
+        }
         // Setting `audio.currentTime` can report 0 until the seek completes.
         // Keep the requested position optimistically and ignore timeupdate
         // events while the element is seeking, otherwise the controlled
@@ -461,6 +507,9 @@ window.__ModuleLoader__.load({
         this.seekTarget = target
         this.seekAt = Date.now()
         this.seekRetries = 0
+        this.pendingSeek = null
+        this.pendingSeekRatio = null
+        this.seekNearEndAt = nearEnd ? Date.now() : 0
         this.time = target
         this.emit()
         const clear = () => {
@@ -473,6 +522,25 @@ window.__ModuleLoader__.load({
         } catch {
           clear()
         }
+      },
+
+      seekRatio(ratio) {
+        if (!Number.isFinite(ratio)) return
+        const clamped = Math.max(0, Math.min(1, ratio))
+        const duration = Number.isFinite(this.duration) && this.duration > 0 ? this.duration : 0
+        if (duration > 0) {
+          this.seek(duration * clamped)
+          return
+        }
+        const audio = this.ensure()
+        if (Number.isFinite(audio.duration) && audio.duration > 0) {
+          this.seek(audio.duration * clamped)
+          return
+        }
+        // 音频还在加载，先记比例；metadata 到了再按真实时长跳。
+        this.pendingSeekRatio = clamped
+        this.pendingSeek = null
+        this.emit()
       },
 
       setVolume(value) {
@@ -842,7 +910,6 @@ window.__ModuleLoader__.load({
       }
       const commit = (value) => {
         setDrag(null)
-        if (!(duration > 0)) return
         onSeek(Math.max(0, Math.min(max, value)))
       }
       const keySeek = (event) => {
@@ -895,7 +962,7 @@ window.__ModuleLoader__.load({
             time: clock.time,
             duration: clock.duration,
             resetKey: `${snapshot.index}:${track?.bvid ?? ''}`,
-            onSeek: (value) => player.seek(value),
+            onSeek: (value) => (clock.duration > 0 ? player.seek(value) : player.seekRatio(value)),
           }),
           h('span', { className: 'bm-time' }, `${durationText(clock.time)} / ${durationText(clock.duration)}`)),
         h('div', { className: 'bm-player-main' },
