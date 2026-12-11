@@ -14,7 +14,7 @@ window.__ModuleLoader__.load({
     const ID = '@local/dsh-bili-music'
     const KIND = 'bili-music'
     const API = '/bili-music/api'
-    const CLIENT_VERSION = '1.0.6'
+    const CLIENT_VERSION = '1.0.7'
 
     // Versions before 1.0.1 created a detached `new Audio()` with no id, so a
     // hot-reloaded client cannot find and stop it. If we are being evaluated
@@ -292,8 +292,16 @@ window.__ModuleLoader__.load({
         audio.addEventListener('ended', () => {
           this.playing = false
           this.buffering = false
-          // 用户把进度条拖到最右端时，浏览器会立刻触发 ended。此时不要再
-          // 自动切歌/循环，否则进度条会从 100% 瞬间回到 0，看起来像“归零”。
+          // seek 刚完成时浏览器/媒体栈可能立刻补一个 ended（尤其目标落点
+          // 贴近真实末尾，或 duration 元数据和真实时长有偏差）。这时绝不
+          // 自动切歌/循环，否则会重新加载音频、从头出声，看起来就是“拖完
+          // 归零并缓冲”。先停在末尾，等用户自己按下一首。
+          if (this.seeking || (this.lastSeekAt !== 0 && Date.now() - this.lastSeekAt < 1500)) {
+            this.seeking = false
+            this.time = Number.isFinite(audio.duration) ? audio.duration : this.time
+            this.emit()
+            return
+          }
           if (this.seekNearEndAt !== 0 && Date.now() - this.seekNearEndAt < 6000) {
             this.seekNearEndAt = 0
             this.time = Number.isFinite(audio.duration) ? audio.duration : this.time
@@ -351,6 +359,8 @@ window.__ModuleLoader__.load({
         this.pendingSeek = null
         this.pendingSeekRatio = null
         this.seekNearEndAt = 0
+        this.lastSeekTarget = null
+        this.lastSeekAt = 0
         this.time = 0
         this.duration = 0
         this.buffering = false
@@ -538,6 +548,13 @@ window.__ModuleLoader__.load({
         try {
           audio.addEventListener('seeked', clear, { once: true })
           audio.currentTime = target
+          // 某些视频的接口时长和音频真实时长有几秒误差：目标值没有贴到
+          // 接口时长的末尾，但落到媒体元素的真实末尾，同样会立刻 ended。
+          // 设置后按真实 currentTime 再判一次，补上“末尾”保护。
+          if (Number.isFinite(audio.duration) && audio.currentTime >= audio.duration - 0.8) {
+            this.seekNearEndAt = Date.now()
+            this.lastSeekAt = Date.now()
+          }
           window.setTimeout(clear, 1200)
         } catch {
           clear()
@@ -605,6 +622,10 @@ window.__ModuleLoader__.load({
         this.load(false)
       },
     }
+
+    // 暴露一个只读调试句柄，自动化测试用它模拟“拖动时 duration 短暂变 0”
+    // 这类媒体栈时序问题；业务代码不依赖它。
+    try { window.__dshBiliPlayer = player } catch { /* non-browser context */ }
 
     // 播放状态分成两档：结构状态（队列/当前曲/播放中/音量/模式）和
     // 时钟（进度）。页面主体只订阅结构状态，避免每 250ms 把整页列表重绘一遍。
@@ -917,34 +938,37 @@ window.__ModuleLoader__.load({
     // ------------------------------------------------------------------- body
 
     function ProgressSlider({ time, duration, resetKey, onSeek }) {
-      const [drag, setDrag] = useState(null)
+      const [dragRatio, setDragRatio] = useState(null)
       const dragRef = useRef(null)
       const barRef = useRef(null)
       const max = Math.max(duration, 1)
       useEffect(() => {
         dragRef.current = null
-        setDrag(null)
+        setDragRatio(null)
       }, [resetKey])
-      const shown = drag ?? Math.min(time, max)
+      // 拖动时存“比例”而不是绝对秒数：歌曲 metadata 往往在拖动过程中才
+      // 从 0 变成真实时长，如果存的是秒数，松手时会被新的 max 截成 0~1 秒，
+      // 表现就是一松手回到开头、重新缓冲。
+      const shown = dragRatio !== null ? Math.min(max, dragRatio * max) : Math.min(time, max)
       const percent = Math.max(0, Math.min(100, (shown / max) * 100))
-      const updateDrag = (value) => {
-        dragRef.current = value
-        setDrag(value)
+      const updateDrag = (ratio) => {
+        dragRef.current = ratio
+        setDragRatio(ratio)
       }
-      const valueAt = (event) => {
+      const ratioAt = (event) => {
         const box = barRef.current?.getBoundingClientRect()
-        if (box === undefined || box.width <= 0) return shown
+        if (box === undefined || box.width <= 0) return dragRef.current ?? (shown / max)
         const clientX = Number(event.clientX)
         // 鼠标被拖出窗口/指针捕获丢失时，Electron 可能给一个 0 或 NaN 的
         // clientX；如果照着算会得到 0，表现为“一松手就归零”。此时退回
         // 最后一次有效拖动位置。
-        if (!Number.isFinite(clientX) || clientX <= 0) return dragRef.current ?? shown
-        return Math.max(0, Math.min(max, ((clientX - box.left) / box.width) * max))
+        if (!Number.isFinite(clientX) || clientX <= 0) return dragRef.current ?? (shown / max)
+        return Math.max(0, Math.min(1, (clientX - box.left) / box.width))
       }
-      const commit = (value) => {
+      const commitRatio = (ratio) => {
         dragRef.current = null
-        setDrag(null)
-        onSeek(Math.max(0, Math.min(max, value)))
+        setDragRatio(null)
+        onSeek(Math.max(0, Math.min(1, ratio)))
       }
       const keySeek = (event) => {
         const keys = ['ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown']
@@ -956,7 +980,7 @@ window.__ModuleLoader__.load({
         if (event.key === 'ArrowRight') next += step
         if (event.key === 'Home') next = 0
         if (event.key === 'End') next = max
-        commit(next)
+        commitRatio(next / max)
       }
       return h('div', {
         className: 'bm-progress', ref: barRef, role: 'slider', tabIndex: 0,
@@ -965,24 +989,24 @@ window.__ModuleLoader__.load({
         onPointerDown: (event) => {
           event.currentTarget.focus()
           try { event.currentTarget.setPointerCapture(event.pointerId) } catch { /* not fatal */ }
-          updateDrag(valueAt(event))
+          updateDrag(ratioAt(event))
           // Clicking (not dragging) should still commit on pointerup.
           event.preventDefault()
         },
         onPointerMove: (event) => {
-          if (event.currentTarget.hasPointerCapture?.(event.pointerId)) updateDrag(valueAt(event))
+          if (event.currentTarget.hasPointerCapture?.(event.pointerId)) updateDrag(ratioAt(event))
         },
         onPointerUp: (event) => {
-          // 用最后一次有效的拖动位置，不要用 pointerup 的坐标重算：
+          // 用最后一次有效的拖动比例，不要用 pointerup 的坐标重算：
           // 指针在窗口外松开时，坐标可能是 0/NaN。
-          const value = dragRef.current ?? valueAt(event)
+          const ratio = dragRef.current ?? ratioAt(event)
           try { event.currentTarget.releasePointerCapture(event.pointerId) } catch { /* not fatal */ }
-          commit(value)
+          commitRatio(ratio)
         },
         onPointerCancel: (event) => {
           try { event.currentTarget.releasePointerCapture(event.pointerId) } catch { /* not fatal */ }
           dragRef.current = null
-          setDrag(null)
+          setDragRatio(null)
         },
         onKeyDown: keySeek,
       },
@@ -999,7 +1023,7 @@ window.__ModuleLoader__.load({
             time: clock.time,
             duration: clock.duration,
             resetKey: `${snapshot.index}:${track?.bvid ?? ''}`,
-            onSeek: (value) => (clock.duration > 0 ? player.seek(value) : player.seekRatio(value)),
+            onSeek: (ratio) => player.seekRatio(ratio),
           }),
           h('span', { className: 'bm-time' }, `${durationText(clock.time)} / ${durationText(clock.duration)}`)),
         h('div', { className: 'bm-player-main' },
