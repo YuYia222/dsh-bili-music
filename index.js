@@ -31,6 +31,7 @@ const CREDENTIAL_KEY = 'dsh-bili-music/session'
 const DATA_DIR = join(homedir(), '.dsh-bili-music')
 const SESSION_FILE = join(DATA_DIR, 'session.json')
 const LIBRARY_FILE = join(DATA_DIR, 'library.json')
+const TASKS_FILE = join(DATA_DIR, 'download-tasks.json')
 const TRACE_FILE = join(DATA_DIR, 'trace.log')
 
 function chooseMediaRoot() {
@@ -143,6 +144,8 @@ function createState(ctx) {
     downloadTasks: new Map(),
     downloadQueue: [],
     downloadRunning: false,
+    tasksReady: null,
+    tasksSaveTimer: undefined,
   }
 }
 
@@ -923,6 +926,118 @@ function pruneDownloadTasks(state) {
   for (const task of finished.slice(30)) state.downloadTasks.delete(task.id)
 }
 
+function scheduleDownloadTasksSave(state) {
+  if (state.tasksSaveTimer !== undefined) clearTimeout(state.tasksSaveTimer)
+  state.tasksSaveTimer = setTimeout(() => {
+    state.tasksSaveTimer = undefined
+    saveDownloadTasks(state).catch(() => {})
+  }, 200)
+  state.tasksSaveTimer.unref?.()
+}
+
+async function saveDownloadTasks(state) {
+  await mkdir(DATA_DIR, { recursive: true })
+  const tasks = [...state.downloadTasks.values()]
+    .sort((left, right) => right.startedAt - left.startedAt)
+    .map(serializeDownloadTask)
+  const temp = `${TASKS_FILE}.${process.pid}.tmp`
+  await writeFile(temp, JSON.stringify({ version: 1, tasks }, null, 2), 'utf8')
+  await rename(temp, TASKS_FILE)
+}
+
+// 下载列表不能只活在内存里：DSH 更新/重启后要能从磁盘恢复。
+// 同时扫描 downloads/ 目录，把旧版本没有写进任务文件的已下载歌曲补回来。
+async function loadDownloadTasks(state) {
+  await ensureMediaDirs()
+  let stored = []
+  try {
+    const value = JSON.parse(await readFile(TASKS_FILE, 'utf8'))
+    if (Array.isArray(value?.tasks)) stored = value.tasks
+  } catch {
+    // 第一次运行，或任务文件被用户删掉；下面靠下载目录恢复。
+  }
+  for (const raw of stored.slice(0, 80)) {
+    if (raw === null || typeof raw !== 'object') continue
+    const bvid = String(raw.bvid ?? '')
+    if (!/^BV[0-9A-Za-z]{8,}$/.test(bvid)) continue
+    const status = ['queued', 'running', 'done', 'error'].includes(raw.status) ? raw.status : 'error'
+    const task = {
+      id: String(raw.id ?? '').slice(0, 80) || `stored:${bvid}`,
+      bvid,
+      cid: Number(raw.cid) > 0 ? Number(raw.cid) : 0,
+      title: safeTitle(raw.title, bvid),
+      author: String(raw.author ?? '').slice(0, 80),
+      status,
+      received: Number(raw.received) > 0 ? Number(raw.received) : 0,
+      total: Number(raw.total) > 0 ? Number(raw.total) : 0,
+      error: String(raw.error ?? '').slice(0, 300),
+      startedAt: Number(raw.startedAt) > 0 ? Number(raw.startedAt) : Date.now(),
+      finishedAt: Number(raw.finishedAt) > 0 ? Number(raw.finishedAt) : 0,
+    }
+    if (task.status === 'queued' || task.status === 'running') {
+      task.status = 'error'
+      task.error = 'DSH 重启，下载任务已中断'
+      task.finishedAt = task.finishedAt || Date.now()
+    }
+    state.downloadTasks.set(task.id, task)
+  }
+
+  let entries = []
+  try {
+    entries = await readdir(DOWNLOAD_DIR, { withFileTypes: true })
+  } catch {
+    entries = []
+  }
+  for (const entry of entries) {
+    if (!entry.isFile()) continue
+    const parsed = parseDownloadName(entry.name)
+    if (parsed === null) continue
+    const info = await fileInfo(join(DOWNLOAD_DIR, entry.name))
+    if (info === null) continue
+    const existing = [...state.downloadTasks.values()].find((task) => task.bvid === parsed.bvid)
+    if (existing !== undefined) {
+      existing.status = 'done'
+      existing.title = parsed.title
+      existing.author = existing.author || '本地文件'
+      existing.received = info.size
+      existing.total = info.size
+      existing.error = ''
+      existing.finishedAt = Math.round(info.mtimeMs)
+      continue
+    }
+    state.downloadTasks.set(`disk:${parsed.bvid}`, {
+      id: `disk:${parsed.bvid}`,
+      bvid: parsed.bvid,
+      cid: 0,
+      title: parsed.title,
+      author: '本地文件',
+      status: 'done',
+      received: info.size,
+      total: info.size,
+      error: '',
+      startedAt: Math.round(info.mtimeMs),
+      finishedAt: Math.round(info.mtimeMs),
+    })
+  }
+
+  // 已下载任务如果文件被用户从资源管理器删掉，就不要再显示。
+  for (const task of [...state.downloadTasks.values()]) {
+    if (task.status !== 'done') continue
+    if (await findDownload(task.bvid) === null) state.downloadTasks.delete(task.id)
+  }
+  // 同一首歌失败后重试会留下多条任务；恢复时按 bvid 只保留最新一条，避免列表重复。
+  const newest = new Map()
+  for (const task of state.downloadTasks.values()) {
+    const previous = newest.get(task.bvid)
+    if (previous === undefined || task.startedAt > previous.startedAt) newest.set(task.bvid, task)
+  }
+  for (const task of [...state.downloadTasks.values()]) {
+    if (newest.get(task.bvid) !== task) state.downloadTasks.delete(task.id)
+  }
+  pruneDownloadTasks(state)
+  await saveDownloadTasks(state).catch(() => {})
+}
+
 function createDownloadTask(state, data) {
   const running = [...state.downloadTasks.values()].find((task) => task.bvid === data.bvid && (task.status === 'queued' || task.status === 'running'))
   if (running !== undefined) return running
@@ -941,6 +1056,7 @@ function createDownloadTask(state, data) {
   }
   state.downloadTasks.set(task.id, task)
   pruneDownloadTasks(state)
+  scheduleDownloadTasksSave(state)
   return task
 }
 
@@ -953,6 +1069,7 @@ async function pumpDownloadQueue(state) {
       if (task === undefined || task.status !== 'queued') continue
       task.status = 'running'
       task.startedAt = Date.now()
+      scheduleDownloadTasksSave(state)
       try {
         const item = await downloadAudio(state, task.bvid, task.cid, task.title, task)
         task.status = 'done'
@@ -964,6 +1081,7 @@ async function pumpDownloadQueue(state) {
         task.error = error instanceof Error ? error.message : String(error)
         task.finishedAt = Date.now()
       }
+      scheduleDownloadTasksSave(state)
     }
   } finally {
     state.downloadRunning = false
@@ -1554,6 +1672,7 @@ async function handleApi(ctx, state, req, res) {
     }
 
     if (req.method === 'POST' && path === '/download') {
+      await state.tasksReady
       const body = await readJsonBody(req)
       const bvid = cleanText(body.bvid, 24)
       if (!/^BV[0-9A-Za-z]{8,}$/.test(bvid)) throw new ApiError('歌曲 bvid 不合法', 400)
@@ -1567,6 +1686,7 @@ async function handleApi(ctx, state, req, res) {
     }
 
     if (req.method === 'POST' && path === '/download/task') {
+      await state.tasksReady
       const body = await readJsonBody(req)
       const bvid = cleanText(body.bvid, 24)
       if (!/^BV[0-9A-Za-z]{8,}$/.test(bvid)) throw new ApiError('歌曲 bvid 不合法', 400)
@@ -1579,6 +1699,7 @@ async function handleApi(ctx, state, req, res) {
     }
 
     if (req.method === 'GET' && path === '/download/tasks') {
+      await state.tasksReady
       pruneDownloadTasks(state)
       const tasks = [...state.downloadTasks.values()]
         .sort((left, right) => right.startedAt - left.startedAt)
@@ -1651,6 +1772,16 @@ export function apply(ctx) {
     state.session = session
     return session
   }).catch(() => null)
+
+  state.tasksReady = loadDownloadTasks(state).catch(() => {})
+
+  ctx.effect(() => () => {
+    if (state.tasksSaveTimer !== undefined) {
+      clearTimeout(state.tasksSaveTimer)
+      state.tasksSaveTimer = undefined
+    }
+    saveDownloadTasks(state).catch(() => {})
+  }, 'bili-music: persist download tasks')
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'prefix',
