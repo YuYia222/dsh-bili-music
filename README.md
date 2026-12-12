@@ -2,7 +2,7 @@
 
 给 DeepSeek Harness 桌面版用的侧边栏插件：**在左侧栏里听 B 站，不加载视频画面**，登录一次就能同步关注、收藏夹和 UP 投稿，也支持热门、搜索、歌词、批量操作和本地歌单。
 
-**当前版本：`1.1.4`** · [更新日志](CHANGELOG.md)
+**当前版本：`1.2.0`** · [更新日志](CHANGELOG.md)
 
 ![B站音乐：发现页与底部播放条](docs/images/discover.png)
 
@@ -51,6 +51,17 @@ dsh plugin --profile desktop remove @local/dsh-bili-music
 | **本地收藏与歌单** | 把任意视频收进插件收藏，自建歌单，支持改名、删除、拖动排序 |
 | **批量操作** | 在 UP 投稿、收藏夹详情、搜索结果里批量收藏 / 加入歌单 / 下载；在「我的收藏」和歌单详情里批量移除 |
 | **顶部播放条** | 回到聊天页时，Session 标题旁显示一条透明迷你播放条；进入 B站音乐页自动隐藏 |
+| **外观 / 主题** | 标题栏水滴按钮：毛玻璃、纯色、完全透明三种背景，可调透明度；自动跟随 DSH 深色/浅色主题 |
+
+### 外观
+
+标题栏右上角的水滴按钮可以打开外观面板：
+
+- **毛玻璃**：透出 DSH 壁纸，带模糊和轻微提亮，适合想让侧边栏和背景融在一起。
+- **纯色**：使用当前 DSH 主题的实色底，不模糊。
+- **完全透明**：不铺背景，只留下文字和控件。
+
+下面的滑杆控制不透明度（10%–100%）；选择会保存在本机，刷新或重启后仍然生效。浅色主题下的文字、边框和悬停底色会自动切成深色，不再出现“浅色主题配纯黑背景”。
 
 ### 歌词
 
@@ -111,7 +122,7 @@ dsh plugin --profile desktop install git+https://github.com/YuYia222/dsh-bili-mu
 想固定版本就装标签，例如：
 
 ```bash
-dsh plugin --profile desktop install git+https://github.com/YuYia222/dsh-bili-music.git#v1.1.4
+dsh plugin --profile desktop install git+https://github.com/YuYia222/dsh-bili-music.git#v1.2.0
 ```
 
 这种方式也会保留登录态和本地歌单。
