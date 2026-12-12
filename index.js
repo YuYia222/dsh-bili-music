@@ -105,6 +105,7 @@ async function fetchJsonRaw(url, { session = null, headers = {}, timeout = 15000
   const timer = setTimeout(() => { controller.abort() }, timeout)
   try {
     const response = await fetch(url, { headers: baseHeaders(session, headers), signal: controller.signal, redirect: 'follow' })
+    clearTimeout(timer)
     const text = await response.text()
     let body
     try {
@@ -1169,7 +1170,14 @@ async function downloadAudio(state, bvid, cid, title, task = null) {
 
 async function streamAudioCached(state, req, res, url, bvid) {
   const controller = new AbortController()
-  res.on('close', () => { controller.abort() })
+  let headersReceived = false
+  // Node 的 fetch 在响应体还在读时被 abort 会在内部抛出不可捕获的 AbortError。
+  // 所以只在还没拿到响应头、请求仍挂起时允许取消；拿到响应后改为销毁数据流。
+  const abortIfPending = () => {
+    if (headersReceived) return
+    try { controller.abort() } catch { /* 已经结束的请求忽略即可 */ }
+  }
+  res.on('close', abortIfPending)
   let upstream
   try {
     upstream = await fetch(url, { headers: baseHeaders(null), redirect: 'follow', signal: controller.signal })
@@ -1177,6 +1185,9 @@ async function streamAudioCached(state, req, res, url, bvid) {
     if (error.name === 'AbortError') return
     sendJson(res, 502, { error: `音频 CDN 连接失败：${error.message}` })
     return
+  } finally {
+    headersReceived = true
+    res.off('close', abortIfPending)
   }
   if (!upstream.ok && upstream.status !== 206) {
     const text = await upstream.text().catch(() => '')
@@ -1199,12 +1210,15 @@ async function streamAudioCached(state, req, res, url, bvid) {
   const target = join(CACHE_DIR, `${bvid}.m4a`)
   const cache = createWriteStream(temp)
   const pass = new PassThrough()
+  const source = Readable.fromWeb(upstream.body)
   let finished = false
   let cleaned = false
   const cleanup = () => {
     if (finished || cleaned) return
     cleaned = true
+    source.destroy()
     cache.destroy()
+    pass.destroy()
     unlink(temp).catch(() => {})
     if (!res.writableEnded) res.destroy()
   }
@@ -1235,14 +1249,20 @@ async function streamAudioCached(state, req, res, url, bvid) {
   res.on('close', () => {
     if (!res.writableEnded) cleanup()
   })
-  Readable.fromWeb(upstream.body).pipe(pass)
+  source.on('error', cleanup)
+  source.pipe(pass)
   pass.pipe(res)
 }
 
 async function streamAudio(state, req, res, url) {
   const range = req.headers.range
   const controller = new AbortController()
-  res.on('close', () => { controller.abort() })
+  let headersReceived = false
+  const abortIfPending = () => {
+    if (headersReceived) return
+    try { controller.abort() } catch { /* 已经结束的请求忽略即可 */ }
+  }
+  res.on('close', abortIfPending)
   const headers = baseHeaders(null, range === undefined ? {} : { range })
   let upstream
   try {
@@ -1251,6 +1271,9 @@ async function streamAudio(state, req, res, url) {
     if (error.name === 'AbortError') return
     sendJson(res, 502, { error: `音频 CDN 连接失败：${error.message}` })
     return
+  } finally {
+    headersReceived = true
+    res.off('close', abortIfPending)
   }
   if (!upstream.ok && upstream.status !== 206) {
     const text = await upstream.text().catch(() => '')
@@ -1273,6 +1296,7 @@ async function streamAudio(state, req, res, url) {
   }
   const body = Readable.fromWeb(upstream.body)
   body.on('error', () => { res.destroy() })
+  res.on('close', () => { body.destroy() })
   body.pipe(res)
 }
 

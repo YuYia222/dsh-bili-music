@@ -14,7 +14,7 @@ window.__ModuleLoader__.load({
     const ID = '@local/dsh-bili-music'
     const KIND = 'bili-music'
     const API = '/bili-music/api'
-    const CLIENT_VERSION = '1.1.3'
+    const CLIENT_VERSION = '1.1.4'
     // In the desktop shell the page is a custom-protocol origin. Its forwarding
     // layer drops Content-Length, so a media element cannot seek: setting
     // currentTime snaps back to 0. Fetching the same track through the page's
