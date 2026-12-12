@@ -1635,8 +1635,10 @@ async function handleApi(ctx, state, req, res) {
     if (req.method === 'GET' && path === '/up') {
       const mid = Number(url.searchParams.get('mid'))
       if (!Number.isFinite(mid) || mid <= 0) throw new ApiError('缺少 UP 主 mid', 400)
-      const result = await upVideos(state, mid, page, 30)
-      sendJson(res, 200, { items: result.items, more: page * 30 < result.total, total: result.total })
+      const requested = Number(url.searchParams.get('ps'))
+      const pageSize = Number.isFinite(requested) && requested > 0 ? Math.min(50, Math.floor(requested)) : 30
+      const result = await upVideos(state, mid, page, pageSize)
+      sendJson(res, 200, { items: result.items, more: page * pageSize < result.total, total: result.total })
       return
     }
 
@@ -1648,7 +1650,9 @@ async function handleApi(ctx, state, req, res) {
     if (req.method === 'GET' && path === '/favorite') {
       const id = Number(url.searchParams.get('id'))
       if (!Number.isFinite(id) || id <= 0) throw new ApiError('缺少收藏夹 id', 400)
-      sendJson(res, 200, await favoriteItems(state, id, page, 20))
+      const requested = Number(url.searchParams.get('ps'))
+      const pageSize = Number.isFinite(requested) && requested > 0 ? Math.min(40, Math.floor(requested)) : 20
+      sendJson(res, 200, await favoriteItems(state, id, page, pageSize))
       return
     }
 

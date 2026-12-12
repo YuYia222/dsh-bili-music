@@ -14,7 +14,7 @@ window.__ModuleLoader__.load({
     const ID = '@local/dsh-bili-music'
     const KIND = 'bili-music'
     const API = '/bili-music/api'
-    const CLIENT_VERSION = '1.1.2'
+    const CLIENT_VERSION = '1.1.3'
     // In the desktop shell the page is a custom-protocol origin. Its forwarding
     // layer drops Content-Length, so a media element cannot seek: setting
     // currentTime snaps back to 0. Fetching the same track through the page's
@@ -1000,9 +1000,9 @@ window.__ModuleLoader__.load({
       }, h(Icon, { name: 'plus', size: 15 })) : null)
     }
 
-    function PlayAll({ label = '播放全部', onClick }) {
-      return h('button', { className: 'bm-playall', type: 'button', onClick },
-        h(Icon, { name: 'play', size: 13 }), label)
+    function PlayAll({ label = '播放全部', onClick, loading = false, disabled = false }) {
+      return h('button', { className: `bm-playall${loading ? ' is-loading' : ''}`, type: 'button', onClick, disabled: disabled || loading },
+        h(Icon, { name: 'play', size: 13 }), loading ? '加载全部…' : label)
     }
 
     function HeaderPlayer() {
@@ -1261,6 +1261,7 @@ window.__ModuleLoader__.load({
       const [batchAdd, setBatchAdd] = useState(null)
       const [batchAddName, setBatchAddName] = useState('')
       const [batchDownloading, setBatchDownloading] = useState(false)
+      const [allBusy, setAllBusy] = useState('')
       const [prompt, setPrompt] = useState(null)
       const [dragging, setDragging] = useState(null)
       const [toast, setToast] = useState('')
@@ -1683,6 +1684,113 @@ window.__ModuleLoader__.load({
         player.playList(tracks, start)
         showToast(`开始播放：${tracks[start]?.title ?? ''}`)
       }, [showToast])
+
+      // 「播放全部」不能只播已经加载的几十条：先开始播当前列表，再把剩余分页边拉边追加进队列。
+      const playAllUp = useCallback(async () => {
+        if (upView === null || allBusy !== '') return
+        const mid = upView.mid
+        setAllBusy('up')
+        setUp((previous) => ({ ...previous, loading: true, error: '' }))
+        try {
+          const entries = up.items.slice()
+          const seen = new Set(entries.map((video) => video.bvid))
+          const initialTracks = entries.filter(playableVideo).map((video) => fromVideo(video, upView.uname))
+          let started = false
+          let trackCount = initialTracks.length
+          if (initialTracks.length > 0) {
+            playList(initialTracks, 0)
+            started = true
+          }
+          let page = up.page
+          let more = up.more
+          while (more && page < 200) {
+            const result = await request(`/up?mid=${mid}&page=${page + 1}&ps=50`)
+            if (!alive.current) return
+            const added = []
+            for (const video of result.items) {
+              if (seen.has(video.bvid)) continue
+              seen.add(video.bvid)
+              entries.push(video)
+              if (playableVideo(video)) added.push(fromVideo(video, upView.uname))
+            }
+            page += 1
+            more = result.more
+            if (added.length > 0) {
+              trackCount += added.length
+              player.add(added)
+            }
+            setUp((previous) => ({ ...previous, items: entries.slice(), page, more, loading: true }))
+          }
+          setUp({ items: entries, page, more, loading: false, error: '' })
+          if (!started) {
+            const tracks = entries.filter(playableVideo).map((video) => fromVideo(video, upView.uname))
+            if (tracks.length === 0) {
+              showToast('这个 UP 没有可播放的视频')
+              return
+            }
+            playList(tracks, 0)
+            trackCount = tracks.length
+          }
+          showToast(`已加载全部 ${trackCount} 首`)
+        } catch (error) {
+          setUp((previous) => ({ ...previous, loading: false, error: error.message }))
+        } finally {
+          if (alive.current) setAllBusy('')
+        }
+      }, [upView, up, allBusy, playList, showToast, player])
+
+      const playAllFav = useCallback(async () => {
+        if (favView === null || allBusy !== '') return
+        const id = favView.id
+        setAllBusy('fav')
+        setFavItems((previous) => ({ ...previous, loading: true, error: '' }))
+        try {
+          const entries = favItems.items.slice()
+          const seen = new Set(entries.map((video) => video.bvid))
+          const initialTracks = entries.filter(playableVideo).map((video) => fromVideo(video, video.author))
+          let started = false
+          let trackCount = initialTracks.length
+          if (initialTracks.length > 0) {
+            playList(initialTracks, 0)
+            started = true
+          }
+          let page = favItems.page
+          let more = favItems.more
+          while (more && page < 500) {
+            const result = await request(`/favorite?id=${id}&page=${page + 1}&ps=40`)
+            if (!alive.current) return
+            const added = []
+            for (const video of result.items) {
+              if (seen.has(video.bvid)) continue
+              seen.add(video.bvid)
+              entries.push(video)
+              if (playableVideo(video)) added.push(fromVideo(video, video.author))
+            }
+            page += 1
+            more = result.more
+            if (added.length > 0) {
+              trackCount += added.length
+              player.add(added)
+            }
+            setFavItems((previous) => ({ ...previous, items: entries.slice(), page, more, loading: true }))
+          }
+          setFavItems({ items: entries, page, more, loading: false, error: '' })
+          if (!started) {
+            const tracks = entries.filter(playableVideo).map((video) => fromVideo(video, video.author))
+            if (tracks.length === 0) {
+              showToast('这个收藏夹没有可播放的视频')
+              return
+            }
+            playList(tracks, 0)
+            trackCount = tracks.length
+          }
+          showToast(`已加载全部 ${trackCount} 首`)
+        } catch (error) {
+          setFavItems((previous) => ({ ...previous, loading: false, error: error.message }))
+        } finally {
+          if (alive.current) setAllBusy('')
+        }
+      }, [favView, favItems, allBusy, playList, showToast, player])
 
       const addTrack = useCallback((item) => {
         player.add([item])
@@ -2209,7 +2317,7 @@ window.__ModuleLoader__.load({
                 h('div', { className: 'bm-detail-title' }, upView.uname),
                 h('div', { className: 'bm-detail-sub' }, `${upView.mid}${upView.sign ? ` · ${upView.sign}` : ''}`))),
             h('div', { className: 'bm-toolbar' },
-              h(PlayAll, { onClick: () => tracks.length > 0 && playList(tracks, 0) }),
+              h(PlayAll, { loading: allBusy === 'up', disabled: allBusy !== '', onClick: playAllUp }),
               h('button', { className: 'bm-icon-btn', type: 'button', title: '刷新', onClick: () => loadUp(upView.mid, 1, false) }, h(Icon, { name: 'refresh', size: 15 })),
               h('span', { className: 'bm-count' }, `${up.items.length} 个视频`)),
             h(ErrorBanner, { message: up.error, onRetry: () => loadUp(upView.mid, 1, false) }),
@@ -2392,7 +2500,7 @@ window.__ModuleLoader__.load({
                 h('div', { className: 'bm-detail-title' }, favView.title),
                 h('div', { className: 'bm-detail-sub' }, `${favView.count} 个内容`))),
             h('div', { className: 'bm-toolbar' },
-              h(PlayAll, { onClick: () => tracks.length > 0 && playList(tracks, 0) }),
+              h(PlayAll, { loading: allBusy === 'fav', disabled: allBusy !== '', onClick: playAllFav }),
               h('button', { className: 'bm-icon-btn', type: 'button', title: '刷新', onClick: () => loadFavItems(favView.id, 1, false) }, h(Icon, { name: 'refresh', size: 15 })),
               h('span', { className: 'bm-count' }, `${favItems.items.length} 个视频`)),
             h(ErrorBanner, { message: favItems.error, onRetry: () => loadFavItems(favView.id, 1, false) }),
@@ -2901,6 +3009,7 @@ window.__ModuleLoader__.load({
       .bm-toolbar { display: flex; align-items: center; gap: 6px; margin: 3px 0 7px; }
       .bm-playall { display: inline-flex; align-items: center; gap: 4px; height: 26px; padding: 0 10px; border: 0; border-radius: 13px; background: var(--bm-pink); color: #fff; font-size: 11.5px; font-weight: 600; cursor: pointer; }
       .bm-playall:hover { filter: brightness(1.06); }
+      .bm-playall:disabled { opacity: .65; cursor: default; filter: none; }
       .bm-detail-head { display: flex; align-items: center; gap: 8px; padding: 1px 0 6px; min-width: 0; }
       .bm-detail-name { min-width: 0; flex: 1; }
       .bm-detail-title { font-size: 12.5px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

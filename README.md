@@ -2,7 +2,7 @@
 
 给 DeepSeek Harness 桌面版用的侧边栏插件：**在左侧栏里听 B 站，不加载视频画面**，登录一次就能同步关注、收藏夹和 UP 投稿，也支持热门、搜索、歌词、批量操作和本地歌单。
 
-**当前版本：`1.1.2`** · [更新日志](CHANGELOG.md)
+**当前版本：`1.1.3`** · [更新日志](CHANGELOG.md)
 
 ![B站音乐：发现页与底部播放条](docs/images/discover.png)
 
@@ -42,6 +42,7 @@ dsh plugin --profile desktop remove @local/dsh-bili-music
 |---|---|
 | **关注列表** | 读取你 B 站账号关注的人，点进去看 TA 的最新投稿 |
 | **收藏夹** | 读取你的 B 站收藏夹与收藏内容，可整夹播放 |
+| **播放全部** | UP 投稿和收藏夹详情的“播放全部”会先开始播第一首，同时在后台把剩余分页全部拉完加入队列，不用再点“全部加载” |
 | **发现** | B 站热门视频 + 关键词搜索；点作者可直接进任意 UP 的投稿页，不需要先关注 |
 | **只放声音** | 自动解析视频的音频流，由本机 DSH Host 代理播放，不渲染视频 |
 | **本地缓存与下载** | 听过的音频缓存 24 小时；每首歌可单独下载到本地，播放时优先读本地文件；下载列表能看到每首歌的实时进度 |
@@ -110,7 +111,7 @@ dsh plugin --profile desktop install git+https://github.com/YuYia222/dsh-bili-mu
 想固定版本就装标签，例如：
 
 ```bash
-dsh plugin --profile desktop install git+https://github.com/YuYia222/dsh-bili-music.git#v1.1.2
+dsh plugin --profile desktop install git+https://github.com/YuYia222/dsh-bili-music.git#v1.1.3
 ```
 
 这种方式也会保留登录态和本地歌单。
