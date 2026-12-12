@@ -14,7 +14,7 @@ window.__ModuleLoader__.load({
     const ID = '@local/dsh-bili-music'
     const KIND = 'bili-music'
     const API = '/bili-music/api'
-    const CLIENT_VERSION = '1.2.0'
+    const CLIENT_VERSION = '1.2.1'
     // In the desktop shell the page is a custom-protocol origin. Its forwarding
     // layer drops Content-Length, so a media element cannot seek: setting
     // currentTime snaps back to 0. Fetching the same track through the page's
@@ -456,9 +456,19 @@ window.__ModuleLoader__.load({
         this.buffering = false
         this.wantPlay = autoplay
         audio.pause()
+        // 立刻清掉上一首的音频。否则切换歌曲时，上一首的 play() Promise 可能
+        // 晚于 pause() 才兑现，把旧音频重新拉起来；新歌还在 fetch 时就会听到
+        // 上一首（看起来像“选中了 A，实际在放 B”）。清空 src 后旧播放彻底
+        // 停止，新歌加载失败也只会静音并报错，不会错播。
+        audio.removeAttribute('src')
+        try { audio.load() } catch { /* not fatal */ }
         if (blobAbort !== null) {
           blobAbort.abort()
           blobAbort = null
+        }
+        if (blobUrl !== '') {
+          URL.revokeObjectURL(blobUrl)
+          blobUrl = ''
         }
         const token = (this.sourceToken = (this.sourceToken ?? 0) + 1)
         if (DESKTOP_BLOB) {
@@ -514,6 +524,13 @@ window.__ModuleLoader__.load({
             this.buffering = false
             this.playing = false
             this.error = error instanceof Error ? error.message : '这个视频暂时无法播放'
+            if (this.audio !== null) {
+              try {
+                this.audio.pause()
+                this.audio.removeAttribute('src')
+                this.audio.load()
+              } catch { /* not fatal */ }
+            }
             this.emit()
           })
       },

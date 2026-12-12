@@ -1766,8 +1766,8 @@ async function handleStream(state, req, res) {
     const url = new URL(req.url ?? '/', 'http://localhost')
     const bvid = url.searchParams.get('bvid') ?? ''
     if (!/^BV[0-9A-Za-z]{8,}$/.test(bvid)) throw new ApiError('缺少有效的 bvid', 400)
-    const cidParam = Number(url.searchParams.get('cid'))
-    const cid = Number.isFinite(cidParam) && cidParam > 0 ? cidParam : await resolveCid(state, bvid)
+    // 本地文件优先：下载/缓存命中时不应该再为了拿 cid 去请求 B 站。
+    // 否则离线、B 站接口慢或被限流时，已经下载好的歌仍会卡在“缓冲中”。
     const downloaded = await findDownload(bvid)
     if (downloaded !== null) {
       await serveLocalFile(req, res, downloaded.file)
@@ -1778,6 +1778,8 @@ async function handleStream(state, req, res) {
       await serveLocalFile(req, res, cached.file)
       return
     }
+    const cidParam = Number(url.searchParams.get('cid'))
+    const cid = Number.isFinite(cidParam) && cidParam > 0 ? cidParam : await resolveCid(state, bvid)
     const audioUrl = await resolveAudioUrl(state, bvid, cid)
     if (req.method === 'GET' && req.headers.range === undefined) {
       await streamAudioCached(state, req, res, audioUrl, bvid)
