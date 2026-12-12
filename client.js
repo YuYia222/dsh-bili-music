@@ -14,7 +14,7 @@ window.__ModuleLoader__.load({
     const ID = '@local/dsh-bili-music'
     const KIND = 'bili-music'
     const API = '/bili-music/api'
-    const CLIENT_VERSION = '1.2.1'
+    const CLIENT_VERSION = '1.2.2'
     // In the desktop shell the page is a custom-protocol origin. Its forwarding
     // layer drops Content-Length, so a media element cannot seek: setting
     // currentTime snaps back to 0. Fetching the same track through the page's
@@ -1489,9 +1489,8 @@ window.__ModuleLoader__.load({
           if (!alive.current) return
           if (result.task) {
             setTasks((previous) => [result.task, ...previous.filter((task) => task.id !== result.task.id)])
+            showToast('已加入下载列表')
           }
-          setDownloadOpen(true)
-          setQueueOpen(false)
         } catch (error) {
           if (alive.current) {
             setDownloading((previous) => {
@@ -2120,10 +2119,6 @@ window.__ModuleLoader__.load({
             }
           }
           if (!alive.current) return
-          if (created.length > 0) {
-            setDownloadOpen(true)
-            setQueueOpen(false)
-          }
           clearBatch()
           const parts = [`已加入下载列表 ${created.length} 首`]
           if (skipped > 0) parts.push(`跳过已下载 ${skipped} 首`)
