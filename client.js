@@ -14,7 +14,7 @@ window.__ModuleLoader__.load({
     const ID = '@local/dsh-bili-music'
     const KIND = 'bili-music'
     const API = '/bili-music/api'
-    const CLIENT_VERSION = '1.2.2'
+    const CLIENT_VERSION = '1.2.3'
     // In the desktop shell the page is a custom-protocol origin. Its forwarding
     // layer drops Content-Length, so a media element cannot seek: setting
     // currentTime snaps back to 0. Fetching the same track through the page's
@@ -630,20 +630,15 @@ window.__ModuleLoader__.load({
 
       prev() {
         this.trace('prev-called')
-        if (this.ensure().currentTime > 3) {
-          this.seek(0)
-          return
-        }
         if (this.queue.length === 0) return
-        if (this.mode === 'one') {
-          this.seek(0)
-          return
-        }
         if (this.mode === 'shuffle') {
           this.index = this.randomIndex()
           this.load()
           return
         }
+        // "Previous" always means the previous track. Do not treat it as a
+        // restart just because the current track has been playing for a while,
+        // and do not restart in single-track mode either.
         this.index = (this.index - 1 + this.queue.length) % this.queue.length
         this.load()
       },

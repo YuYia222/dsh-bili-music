@@ -2,11 +2,11 @@
 
 给 DeepSeek Harness 桌面版用的侧边栏插件：**在左侧栏里听 B 站，不加载视频画面**，登录一次就能同步关注、收藏夹和 UP 投稿，也支持热门、搜索、歌词、批量操作和本地歌单。
 
-**当前版本：`1.2.2`** · [更新日志](CHANGELOG.md)
+**当前版本：`1.2.3`** · [更新日志](CHANGELOG.md)
 
 ![B站音乐：发现页与底部播放条](docs/images/discover.png)
 
-> 非官方插件，与哔哩哔哩无关联。仅供个人学习与自用，请遵守 B 站用户协议，不要用于批量抓取或商业分发。
+> 非官方插件，与哔哩哔哩无关联。本项目采用 PolyForm Noncommercial License 1.0.0：仅允许非商业用途，**禁止商用**。请遵守 B 站用户协议，不要用于批量抓取或商业分发。
 >
 > 界面截图使用示例数据，避免暴露个人账号内容。
 
@@ -122,7 +122,7 @@ dsh plugin --profile desktop install git+https://github.com/YuYia222/dsh-bili-mu
 想固定版本就装标签，例如：
 
 ```bash
-dsh plugin --profile desktop install git+https://github.com/YuYia222/dsh-bili-music.git#v1.2.2
+dsh plugin --profile desktop install git+https://github.com/YuYia222/dsh-bili-music.git#v1.2.3
 ```
 
 这种方式也会保留登录态和本地歌单。
@@ -145,4 +145,6 @@ git clone https://github.com/YuYia222/dsh-bili-music.git
 
 ## License
 
-MIT，见 [LICENSE](LICENSE)。
+[PolyForm Noncommercial License 1.0.0](LICENSE)，仅允许非商业用途，**禁止商用**。
+
+此前发布的 1.2.2 及更早版本仍按当时的 MIT 许可提供。
